@@ -499,7 +499,7 @@ function bindKeyboardShortcuts() {
       video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
       showControlsTemporarily();
     } else if (ev.key === "s" || ev.key === "S") {
-      if (!skipIntroOverlay.classList.contains("hidden")) {
+      if (state.activeShow?.media_type !== "movie" && !skipIntroOverlay.classList.contains("hidden")) {
         ev.preventDefault();
         skipIntro();
       }
@@ -511,11 +511,15 @@ function bindKeyboardShortcuts() {
       ev.preventDefault();
       toggleMute();
     } else if (ev.key === "n" || ev.key === "N") {
-      ev.preventDefault();
-      controlHooks.goNextEpisode();
+      if (state.activeShow?.media_type !== "movie") {
+        ev.preventDefault();
+        controlHooks.goNextEpisode();
+      }
     } else if (ev.key === "p" || ev.key === "P") {
-      ev.preventDefault();
-      controlHooks.goPrevEpisode();
+      if (state.activeShow?.media_type !== "movie") {
+        ev.preventDefault();
+        controlHooks.goPrevEpisode();
+      }
     } else if (ev.key === "r" || ev.key === "R") {
       ev.preventDefault();
       controlHooks.seekToTime(0);

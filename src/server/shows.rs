@@ -12,16 +12,18 @@ use serde_json::{json, Value};
 use crate::error::{NotflixError, Result};
 use crate::intelligence::is_video_extension;
 use crate::media::{find_show_poster, guess_image_mime};
-use crate::storage::{NotflixStore, WatchHistoryExport};
-use crate::util::{canonicalize_clean, expand_tilde_str};
+use crate::storage::{NotflixStore, UserScope, WatchHistoryExport};
+use crate::util::{canonicalize_clean, expand_tilde_str, resolve_path};
 
+use super::auth::{AdminScope, AuthScope};
+use super::uploads::resolve_managed_media_subdir;
 use super::{
-    binary_response, json_no_store, optional_bool_or, parse_json_object, read_file_or_not_found,
-    required_trimmed_string, run_blocking, value_as_trimmed_string, AppState, MAX_JSON_BODY_BYTES,
+    binary_response, deserialize_opt_lenient_string, json_no_store, media_cache_control,
+    opt_trimmed, parse_json, read_file_or_not_found, resolve_canonical, run_blocking, AppState,
 };
 
 // ---------------------------------------------------------------------------
-// Filesystem Browser Endpoint
+// Request DTOs
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Default)]
@@ -29,15 +31,94 @@ pub(super) struct BrowseQuery {
     path: Option<String>,
 }
 
-fn browse_directory(target: &Path) -> Result<Value> {
-    let resolved = canonicalize_clean(target).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            NotflixError::NotFound(format!("Directory not found: {}", target.display()))
-        } else {
-            NotflixError::BadRequest(format!("Cannot resolve path: {e}"))
-        }
-    })?;
+#[derive(Deserialize, Default)]
+pub(super) struct ShowDetailQuery {
+    autosync: Option<String>,
+}
 
+#[derive(Deserialize, Default)]
+struct EmptyReq {}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CreateShowReq {
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    folder_path: Option<String>,
+    name: Option<String>,
+    media_type: Option<String>,
+    visibility: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UpdateShowReq {
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    name: Option<String>,
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    visibility: Option<String>,
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    media_type: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RescanReq {
+    reset_order: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SelectEpisodeReq {
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    episode_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReorderEpisodeReq {
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    episode_id: Option<String>,
+    target_index: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BulkWatchedReq {
+    episode_ids: Option<Vec<Value>>,
+    watched: Option<bool>,
+    reset_position: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem Browser Endpoint
+// ---------------------------------------------------------------------------
+
+fn ensure_within_jail(path: &Path, jail: Option<&Path>, err_msg: &str) -> Result<()> {
+    if let Some(root) = jail {
+        if !path.starts_with(root) {
+            return Err(NotflixError::Forbidden(err_msg.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn browse_directory(target: &Path, media_root: Option<&Path>) -> Result<Value> {
+    const JAIL_ERR: &str = "Path is outside the allowed media root";
+    let jail = media_root.map(resolve_canonical);
+
+    let resolved = match canonicalize_clean(target) {
+        Ok(canon) => canon,
+        Err(e) => {
+            ensure_within_jail(&resolve_path(target), jail.as_deref(), JAIL_ERR)?;
+            return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                NotflixError::NotFound(format!("Directory not found: {}", target.display()))
+            } else {
+                NotflixError::BadRequest(format!("Cannot resolve path: {e}"))
+            });
+        }
+    };
+
+    ensure_within_jail(&resolved, jail.as_deref(), JAIL_ERR)?;
     if !resolved.is_dir() {
         return Err(NotflixError::NotFound(format!(
             "Directory not found: {}",
@@ -69,9 +150,13 @@ fn browse_directory(target: &Path) -> Result<Value> {
             continue;
         };
         if meta.is_dir() {
+            if let Some(ref root) = jail {
+                if !canonicalize_clean(&path).is_ok_and(|c| c.starts_with(root)) {
+                    continue;
+                }
+            }
             let name_owned = name.into_owned();
-            let sort_key = name_owned.to_lowercase();
-            dirs_out.push((sort_key, name_owned, path));
+            dirs_out.push((name_owned.to_lowercase(), name_owned, path));
         } else if meta.is_file()
             && path
                 .extension()
@@ -85,17 +170,16 @@ fn browse_directory(target: &Path) -> Result<Value> {
     dirs_out.sort_by(|a, b| a.0.cmp(&b.0));
     let directories: Vec<Value> = dirs_out
         .into_iter()
-        .map(|(_, name, path)| {
-            json!({
-                "name": name,
-                "path": path.to_string_lossy().as_ref(),
-            })
-        })
+        .map(|(_, name, path)| json!({ "name": name, "path": path.to_string_lossy().as_ref() }))
         .collect();
 
     let parent = resolved
         .parent()
         .filter(|p| *p != resolved.as_path())
+        .filter(|p| match jail.as_deref() {
+            Some(root) => resolved.as_path() != root && p.starts_with(root),
+            None => true,
+        })
         .map(|p| p.to_string_lossy().into_owned());
 
     Ok(json!({
@@ -106,15 +190,23 @@ fn browse_directory(target: &Path) -> Result<Value> {
     }))
 }
 
-pub(super) async fn handle_fs_browse(Query(query): Query<BrowseQuery>) -> Result<Response> {
+pub(super) async fn handle_fs_browse(
+    State(state): State<AppState>,
+    _admin: AdminScope,
+    Query(query): Query<BrowseQuery>,
+) -> Result<Response> {
     let raw_path = query.path.as_deref().unwrap_or_default().trim();
+    let media_root = state.server_config.media_root.clone();
     let target = if raw_path.is_empty() {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        media_root
+            .clone()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
     } else {
         expand_tilde_str(raw_path)
     };
 
-    let payload = run_blocking(move || browse_directory(&target)).await??;
+    let payload = run_blocking(move || browse_directory(&target, media_root.as_deref())).await??;
     Ok(json_no_store(StatusCode::OK, payload))
 }
 
@@ -122,25 +214,55 @@ pub(super) async fn handle_fs_browse(Query(query): Query<BrowseQuery>) -> Result
 // Shows Endpoints
 // ---------------------------------------------------------------------------
 
-pub(super) async fn handle_list_shows(State(state): State<AppState>) -> Result<Response> {
-    let store = state.store.clone();
-    let shows = run_blocking(move || store.list_shows()).await??;
+pub(super) async fn handle_list_shows(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+) -> Result<Response> {
+    let shows = state.with_store(move |s| s.list_shows_for(&scope)).await?;
     Ok(json_no_store(StatusCode::OK, json!({ "shows": shows })))
 }
 
 pub(super) async fn handle_create_show(
     State(state): State<AppState>,
+    AdminScope(_scope, maybe_user): AdminScope,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let folder_path = required_trimmed_string(&map, "folder_path")?;
-    let name = map
-        .get("name")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let req: CreateShowReq = parse_json(&body)?;
+    let folder_path = opt_trimmed(req.folder_path)
+        .ok_or_else(|| NotflixError::BadRequest("folder_path is required".to_string()))?;
+    let media_type = opt_trimmed(req.media_type);
+    let visibility = opt_trimmed(req.visibility);
 
-    let store = state.store.clone();
-    let (show, ll) = run_blocking(move || store.add_show(&folder_path, name.as_deref())).await??;
+    let auth_enabled = state.server_config.auth_enabled;
+    let media_root = state.server_config.media_root.clone();
+    let owner_id = maybe_user.map(|u| u.id);
+
+    let (show, ll) = state
+        .with_store(move |store| {
+            if let Some(ref root) = media_root {
+                let jail = resolve_canonical(root);
+                let resolved = resolve_canonical(&expand_tilde_str(&folder_path));
+                ensure_within_jail(
+                    &resolved,
+                    Some(&jail),
+                    "Folder path must be inside the server media root",
+                )?;
+            }
+
+            if auth_enabled || media_type.is_some() || visibility.is_some() {
+                store.add_show_with_meta(
+                    &folder_path,
+                    req.name.as_deref(),
+                    media_type.as_deref().unwrap_or("tv"),
+                    owner_id.as_deref(),
+                    visibility.as_deref().unwrap_or("shared"),
+                    false,
+                )
+            } else {
+                store.add_show(&folder_path, req.name.as_deref())
+            }
+        })
+        .await?;
 
     Ok(json_no_store(
         StatusCode::CREATED,
@@ -148,86 +270,112 @@ pub(super) async fn handle_create_show(
     ))
 }
 
-#[derive(Deserialize, Default)]
-pub(super) struct ShowDetailQuery {
-    autosync: Option<String>,
-}
-
 pub(super) async fn handle_get_show(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     Query(query): Query<ShowDetailQuery>,
 ) -> Result<Response> {
     let autosync = matches!(query.autosync.as_deref(), Some("1" | "true" | "yes"));
-    let store = state.store.clone();
-
-    run_blocking(move || {
-        if autosync {
-            match store.rescan_show(&show_id, false) {
-                Ok(Some((show, ll, diff))) => {
-                    return Ok(json_no_store(
-                        StatusCode::OK,
-                        json!({
+    let payload = state
+        .with_store(move |store| {
+            if autosync {
+                match store.rescan_show_for(&show_id, false, &scope) {
+                    Ok(Some((show, ll, diff))) => {
+                        return Ok(json!({
                             "show": show,
                             "linked_list": ll.to_json(),
                             "diff": diff,
-                        }),
-                    ));
+                        }));
+                    }
+                    Ok(None) | Err(NotflixError::NotFound(_)) | Err(NotflixError::Forbidden(_)) => {
+                    }
+                    Err(e) => return Err(e),
                 }
-                Ok(None) | Err(NotflixError::NotFound(_)) => {}
-                Err(e) => return Err(e),
             }
-        }
 
-        let Some((show, ll)) = store.get_show(&show_id)? else {
-            return Err(NotflixError::NotFound("Show not found".to_string()));
-        };
-        Ok(json_no_store(
-            StatusCode::OK,
-            json!({ "show": show, "linked_list": ll.to_json() }),
-        ))
-    })
-    .await?
+            let (show, ll) = store
+                .get_show_for(&show_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            Ok(json!({ "show": show, "linked_list": ll.to_json() }))
+        })
+        .await?;
+
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_rename_show(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let name = required_trimmed_string(&map, "name")?;
-    let Some(updated_show) = state.store.rename_show(&show_id, &name)? else {
-        return Err(NotflixError::NotFound("Show not found".to_string()));
-    };
-    Ok(json_no_store(
-        StatusCode::OK,
-        json!({ "show": updated_show }),
-    ))
+    let req: UpdateShowReq = parse_json(&body)?;
+    if req.name.is_none() && req.visibility.is_none() && req.media_type.is_none() {
+        return Err(NotflixError::BadRequest(
+            "At least one of name, visibility, or media_type is required".to_string(),
+        ));
+    }
+
+    let updated = state
+        .store
+        .update_show_meta_for(
+            &show_id,
+            req.name.as_deref(),
+            req.visibility.as_deref(),
+            req.media_type.as_deref(),
+            &scope,
+        )?
+        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
+    Ok(json_no_store(StatusCode::OK, json!({ "show": updated })))
 }
 
 pub(super) async fn handle_delete_show(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
 ) -> Result<Response> {
-    if !state.store.delete_show(&show_id)? {
-        return Err(NotflixError::NotFound("Show not found".to_string()));
+    let deleted_show = state
+        .store
+        .delete_show_for(&show_id, &scope)?
+        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
+    if deleted_show.is_managed_upload {
+        if let Some(media_root) = state.server_config.media_root.clone() {
+            let folder_path = PathBuf::from(&deleted_show.folder_path);
+            let _ = run_blocking(move || {
+                if let Some(safe_dir) = resolve_managed_media_subdir(&folder_path, &media_root) {
+                    if let Err(err) = std::fs::remove_dir_all(&safe_dir) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(
+                                "Failed to remove managed upload directory {}: {err}",
+                                safe_dir.display()
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+        }
     }
+
     Ok(json_no_store(StatusCode::OK, json!({ "deleted": true })))
 }
 
 pub(super) async fn handle_rescan_show(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let reset_order = optional_bool_or(&map, "reset_order", false);
-    let store = state.store.clone();
-    let res = run_blocking(move || store.rescan_show(&show_id, reset_order)).await??;
-    let Some((show, ll, diff)) = res else {
-        return Err(NotflixError::NotFound("Show not found".to_string()));
-    };
+    let req: RescanReq = parse_json(&body)?;
+    let reset_order = req.reset_order.unwrap_or(false);
+    let (show, ll, diff) = state
+        .with_store(move |s| s.rescan_show_for(&show_id, reset_order, &scope))
+        .await?
+        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "show": show, "linked_list": ll.to_json(), "diff": diff }),
@@ -236,34 +384,41 @@ pub(super) async fn handle_rescan_show(
 
 pub(super) async fn handle_next_episode(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let _ = parse_json_object(&body)?;
-    handle_step(&state.store, &show_id, true)
+    let _: EmptyReq = parse_json(&body)?;
+    handle_step(&state.store, &show_id, true, &scope)
 }
 
 pub(super) async fn handle_prev_episode(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let _ = parse_json_object(&body)?;
-    handle_step(&state.store, &show_id, false)
+    let _: EmptyReq = parse_json(&body)?;
+    handle_step(&state.store, &show_id, false, &scope)
 }
 
-fn handle_step(store: &NotflixStore, show_id: &str, forward: bool) -> Result<Response> {
+fn handle_step(
+    store: &NotflixStore,
+    show_id: &str,
+    forward: bool,
+    scope: &UserScope,
+) -> Result<Response> {
     let boundary_key = if forward { "at_end" } else { "at_start" };
     let res = if forward {
-        store.advance_next(show_id)?
+        store.advance_next_for(show_id, scope)?
     } else {
-        store.step_prev(show_id)?
+        store.step_prev_for(show_id, scope)?
     };
 
     let Some((node, ll)) = res else {
-        let Some((_, ll)) = store.get_show(show_id)? else {
-            return Err(NotflixError::NotFound("Show not found".to_string()));
-        };
+        let (_, ll) = store
+            .get_show_for(show_id, scope)?
+            .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
         return Ok(json_no_store(
             StatusCode::OK,
             json!({
@@ -293,52 +448,48 @@ fn handle_step(store: &NotflixStore, show_id: &str, forward: bool) -> Result<Res
 
 pub(super) async fn handle_select_episode(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let episode_id = required_trimmed_string(&map, "episode_id")?;
-    let Some(node) = state.store.select_episode(&show_id, &episode_id)? else {
-        return Err(NotflixError::NotFound(
-            "Show or episode not found".to_string(),
-        ));
-    };
+    let req: SelectEpisodeReq = parse_json(&body)?;
+    let episode_id = opt_trimmed(req.episode_id)
+        .ok_or_else(|| NotflixError::BadRequest("episode_id is required".to_string()))?;
+
+    let node = state
+        .store
+        .select_episode_for(&show_id, &episode_id, &scope)?
+        .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))?;
     let (_, ll) = state
         .store
-        .get_show(&show_id)?
+        .get_show_for(&show_id, &scope)?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
     let ep_json = ll.node_to_json(&node.id, ll.index_of(&node.id));
 
     Ok(json_no_store(
         StatusCode::OK,
-        json!({
-            "episode": ep_json,
-            "linked_list": ll.to_json(),
-        }),
+        json!({ "episode": ep_json, "linked_list": ll.to_json() }),
     ))
 }
 
 pub(super) async fn handle_reorder_episode(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let episode_id = value_as_trimmed_string(map.get("episode_id"));
-    let target_idx = map.get("target_index").and_then(Value::as_i64);
-    let (false, Some(target_idx)) = (episode_id.is_empty(), target_idx) else {
+    let req: ReorderEpisodeReq = parse_json(&body)?;
+    let (Some(episode_id), Some(target_idx)) = (opt_trimmed(req.episode_id), req.target_index)
+    else {
         return Err(NotflixError::BadRequest(
             "episode_id and integer target_index are required".to_string(),
         ));
     };
-    let Some(ll) = state
+
+    let ll = state
         .store
-        .reorder_episode(&show_id, &episode_id, target_idx as isize)?
-    else {
-        return Err(NotflixError::NotFound(
-            "Show or episode not found".to_string(),
-        ));
-    };
+        .reorder_episode_for(&show_id, &episode_id, target_idx as isize, &scope)?
+        .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))?;
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "linked_list": ll.to_json() }),
@@ -347,36 +498,35 @@ pub(super) async fn handle_reorder_episode(
 
 pub(super) async fn handle_bulk_watched(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let Some(raw_ids) = map
-        .get("episode_ids")
-        .and_then(Value::as_array)
+    let req: BulkWatchedReq = parse_json(&body)?;
+    let raw_ids = req
+        .episode_ids
         .filter(|arr| !arr.is_empty())
-    else {
-        return Err(NotflixError::BadRequest(
-            "episode_ids must be a non-empty list".to_string(),
-        ));
-    };
+        .ok_or_else(|| {
+            NotflixError::BadRequest("episode_ids must be a non-empty list".to_string())
+        })?;
     let episode_ids: Vec<String> = raw_ids
-        .iter()
+        .into_iter()
         .map(|v| match v {
-            Value::String(s) => s.clone(),
+            Value::String(s) => s,
             other => other.to_string(),
         })
         .collect();
-    let watched = optional_bool_or(&map, "watched", true);
-    let reset_position = optional_bool_or(&map, "reset_position", false);
 
-    let Some(ll) =
-        state
-            .store
-            .set_episodes_watched(&show_id, &episode_ids, watched, reset_position)?
-    else {
-        return Err(NotflixError::NotFound("Show not found".to_string()));
-    };
+    let ll = state
+        .store
+        .set_episodes_watched_for(
+            &show_id,
+            &episode_ids,
+            req.watched.unwrap_or(true),
+            req.reset_position.unwrap_or(false),
+            &scope,
+        )?
+        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "linked_list": ll.to_json() }),
@@ -389,33 +539,32 @@ pub(super) async fn handle_bulk_watched(
 
 pub(super) async fn handle_show_poster(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
 ) -> Result<Response> {
-    let store = state.store.clone();
-    let (bytes, mime) = run_blocking(move || {
-        let Some((show, _)) = store.get_show(&show_id)? else {
-            return Err(NotflixError::NotFound("Show not found".to_string()));
-        };
-        let Some(poster_path) = find_show_poster(Path::new(&show.folder_path)) else {
-            return Err(NotflixError::NotFound("Poster not found".to_string()));
-        };
-        let data = read_file_or_not_found(&poster_path, "Poster not found")?;
-        let mime = guess_image_mime(&poster_path);
-        Ok((data, mime))
-    })
-    .await??;
+    let (bytes, mime) = state
+        .with_store(move |store| {
+            let (show, _) = store
+                .get_show_for(&show_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            let poster_path = find_show_poster(Path::new(&show.folder_path))
+                .ok_or_else(|| NotflixError::NotFound("Poster not found".to_string()))?;
+            let data = read_file_or_not_found(&poster_path, "Poster not found")?;
+            Ok((data, guess_image_mime(&poster_path)))
+        })
+        .await?;
 
-    Ok(binary_response(
-        StatusCode::OK,
-        mime,
-        "public, max-age=3600",
-        bytes,
-    ))
+    let cache_control = media_cache_control(state.server_config.auth_enabled, 3600);
+    Ok(binary_response(StatusCode::OK, mime, &cache_control, bytes))
 }
 
-pub(super) async fn handle_export_library(State(state): State<AppState>) -> Result<Response> {
-    let store = state.store.clone();
-    let export = run_blocking(move || store.export_watch_history()).await??;
+pub(super) async fn handle_export_library(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+) -> Result<Response> {
+    let export = state
+        .with_store(move |s| s.export_watch_history_for(&scope))
+        .await?;
     let payload = serde_json::to_value(export)
         .map_err(|e| NotflixError::Internal(format!("Failed to serialize export: {e}")))?;
     let mut resp = json_no_store(StatusCode::OK, payload);
@@ -428,17 +577,13 @@ pub(super) async fn handle_export_library(State(state): State<AppState>) -> Resu
 
 pub(super) async fn handle_import_library(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     body: Bytes,
 ) -> Result<Response> {
-    if body.len() > MAX_JSON_BODY_BYTES {
-        return Err(NotflixError::BadRequest(
-            "Invalid JSON body: Request body too large".to_string(),
-        ));
-    }
-    let export: WatchHistoryExport = serde_json::from_slice(&body)
-        .map_err(|e| NotflixError::BadRequest(format!("Invalid watch history export JSON: {e}")))?;
-    let store = state.store.clone();
-    let summary = run_blocking(move || store.import_watch_history(&export)).await??;
+    let export: WatchHistoryExport = parse_json(&body)?;
+    let summary = state
+        .with_store(move |s| s.import_watch_history_for(&export, &scope))
+        .await?;
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "ok": true, "summary": summary }),

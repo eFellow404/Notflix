@@ -384,9 +384,14 @@ export function renderSeasonSidebar({ scrollToActive = false } = {}) {
   summaryParts.push(`${totalWatched} watched`);
   byId("sidebarSummary").textContent = summaryParts.join(" · ");
 
-  // Reorder banner visibility
-  const reorderBanner = byId("reorderBanner");
+  // Reorder banner & management buttons visibility
+  const canManage = state.activeShow.can_manage !== false;
+  byId("rescanShowBtn")?.classList.toggle("hidden", !canManage);
   const toggleReorderBtn = byId("toggleReorderBtn");
+  toggleReorderBtn.classList.toggle("hidden", !canManage);
+  if (!canManage) state.reorderMode = false;
+
+  const reorderBanner = byId("reorderBanner");
   if (state.reorderMode) {
     reorderBanner.classList.remove("hidden");
     toggleReorderBtn.classList.add("active-toggle");

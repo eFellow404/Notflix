@@ -1,13 +1,15 @@
 //! Async Axum HTTP server, REST API, byte-range streaming, and embedded static frontend host.
 
 mod assets;
+mod auth;
 mod episodes;
 mod intros;
 mod shows;
 mod system;
+mod uploads;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -15,20 +17,57 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
-use serde_json::{Map, Value};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{NotflixError, Result};
 use crate::ffmpeg_bin::FfmpegManager;
 use crate::linked_list::EpisodeNode;
-use crate::storage::NotflixStore;
+use crate::storage::{NotflixStore, UserScope};
 use crate::updater::{default_repo_dir, UpdateResult};
-use crate::util::canonicalize_clean;
+use crate::util::{canonicalize_clean, resolve_path};
+
+pub use auth::SESSION_COOKIE_NAME;
+pub use uploads::{cleanup_stale_uploads, CHUNK_SIZE_BYTES};
 
 /// Maximum allowed JSON request payload (12 MiB, covers large visual fingerprint batches).
 pub const MAX_JSON_BODY_BYTES: usize = 12 * 1024 * 1024;
+
+/// Default minimum free disk space reserved on the server media root (2 GiB).
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Configuration distinguishing local single-user `notflix` from multi-user `notflix-server`.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub auth_enabled: bool,
+    pub media_root: Option<PathBuf>,
+    pub min_free_bytes: u64,
+    pub default_quota_bytes: Option<u64>,
+    pub trust_proxy: bool,
+}
+
+impl ServerConfig {
+    /// Default configuration for the local single-user `notflix` desktop binary.
+    pub fn local() -> Self {
+        Self {
+            auth_enabled: false,
+            media_root: None,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            default_quota_bytes: None,
+            trust_proxy: false,
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self::local()
+    }
+}
 
 /// Shared server state passed to all Axum handlers.
 #[derive(Clone)]
@@ -40,7 +79,10 @@ pub struct AppState {
     pub update_lock: Arc<AsyncMutex<()>>,
     pub last_update_result: Arc<StdMutex<Option<UpdateResult>>>,
     pub quiet: bool,
+    pub server_config: ServerConfig,
     pub(super) ffmpeg_manager: Arc<FfmpegManager>,
+    rate_limiter: Arc<auth::LoginRateLimiter>,
+    upload_batches: Arc<uploads::UploadBatchCache>,
 }
 
 impl AppState {
@@ -64,7 +106,10 @@ impl AppState {
             update_lock: Arc::new(AsyncMutex::new(())),
             last_update_result: Arc::new(StdMutex::new(initial_update_result)),
             quiet,
+            server_config: ServerConfig::local(),
             ffmpeg_manager: Arc::new(FfmpegManager::new_disabled()),
+            rate_limiter: Arc::new(auth::LoginRateLimiter::new()),
+            upload_batches: Arc::new(uploads::UploadBatchCache::new()),
         }
     }
 
@@ -73,38 +118,69 @@ impl AppState {
         self
     }
 
+    pub fn with_server_config(mut self, mut cfg: ServerConfig) -> Self {
+        cfg.media_root = cfg.media_root.map(|p| resolve_canonical(&p));
+        self.server_config = cfg;
+        self
+    }
+
     pub fn current_repo_dir(&self) -> PathBuf {
-        self.repo_dir
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock_unpoisoned(&self.repo_dir).clone()
     }
 
     pub fn allow_release_fallback(&self) -> bool {
-        *self
-            .allow_release_fallback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock_unpoisoned(&self.allow_release_fallback)
     }
 
     pub fn set_repo_dir(&self, dir: PathBuf) {
-        let mut guard = self
-            .repo_dir
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = dir;
-        let mut fallback = self
-            .allow_release_fallback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *fallback = false;
+        *lock_unpoisoned(&self.repo_dir) = dir;
+        *lock_unpoisoned(&self.allow_release_fallback) = false;
+    }
+
+    pub(super) async fn with_store<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&NotflixStore) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.store.clone();
+        run_blocking(move || f(&store)).await?
+    }
+
+    pub(super) async fn blocking<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&AppState) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let state = self.clone();
+        run_blocking(move || f(&state)).await?
     }
 }
 
 /// Build the complete Axum router for Notflix.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let uploads_enabled =
+        state.server_config.auth_enabled && state.server_config.media_root.is_some();
+
+    let mut router = Router::new()
         .route("/api/health", get(system::handle_health))
+        .route("/api/auth/status", get(auth::handle_auth_status))
+        .route("/api/auth/setup", post(auth::handle_auth_setup))
+        .route("/api/auth/register", post(auth::handle_auth_register))
+        .route("/api/auth/login", post(auth::handle_auth_login))
+        .route("/api/auth/logout", post(auth::handle_auth_logout))
+        .route("/api/auth/password", post(auth::handle_auth_password))
+        .route(
+            "/api/admin/users",
+            get(auth::handle_admin_list_users).post(auth::handle_admin_create_user),
+        )
+        .route(
+            "/api/admin/users/{id}",
+            patch(auth::handle_admin_update_user).delete(auth::handle_admin_delete_user),
+        )
+        .route(
+            "/api/admin/settings",
+            get(auth::handle_admin_get_settings).put(auth::handle_admin_update_settings),
+        )
         .route("/api/update/status", get(system::handle_update_status))
         .route("/api/update/check", post(system::handle_update_check))
         .route("/api/update/apply", post(system::handle_update_apply))
@@ -159,7 +235,28 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/episodes/{id}/stream",
             get(episodes::handle_stream_get).head(episodes::handle_stream_head),
-        )
+        );
+
+    if uploads_enabled {
+        let chunk_route = Router::new()
+            .route("/api/uploads/{id}/chunk", put(uploads::handle_upload_chunk))
+            .layer(DefaultBodyLimit::max(uploads::MAX_CHUNK_BODY_BYTES));
+
+        router = router
+            .route("/api/uploads/init", post(uploads::handle_upload_init))
+            .route(
+                "/api/uploads/finalize",
+                post(uploads::handle_upload_finalize),
+            )
+            .route(
+                "/api/uploads/{id}/complete",
+                post(uploads::handle_upload_complete),
+            )
+            .route("/api/uploads/{id}", delete(uploads::handle_upload_cancel))
+            .merge(chunk_route);
+    }
+
+    router
         .route(
             "/",
             get(assets::handle_index_get).head(assets::handle_index_head),
@@ -189,10 +286,37 @@ async fn access_log_middleware(
     let uri = req.uri().clone();
     let start = Instant::now();
     let response = next.run(req).await;
-    let status = response.status().as_u16();
-    let ms = start.elapsed().as_millis();
-    tracing::info!("{method} {uri} -> {status} ({ms}ms)");
+    tracing::info!(
+        "{method} {uri} -> {} ({}ms)",
+        response.status().as_u16(),
+        start.elapsed().as_millis()
+    );
     response
+}
+
+pub(super) fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn resolve_canonical(path: &Path) -> PathBuf {
+    canonicalize_clean(path).unwrap_or_else(|_| resolve_path(path))
+}
+
+pub(super) fn media_cache_control(auth_enabled: bool, max_age: u32) -> String {
+    let scope = if auth_enabled { "private" } else { "public" };
+    format!("{scope}, max-age={max_age}")
+}
+
+pub(super) fn effective_default_quota(
+    store: &NotflixStore,
+    config_default: Option<u64>,
+) -> Result<Option<u64>> {
+    Ok(store
+        .get_default_quota_bytes()?
+        .filter(|&q| q > 0)
+        .or_else(|| config_default.filter(|&q| q > 0)))
 }
 
 pub(super) fn json_no_store(status: StatusCode, payload: Value) -> Response {
@@ -205,20 +329,21 @@ pub(super) fn json_no_store(status: StatusCode, payload: Value) -> Response {
 pub(super) fn binary_response(
     status: StatusCode,
     content_type: &'static str,
-    cache_control: &'static str,
+    cache_control: &str,
     body: Vec<u8>,
 ) -> Response {
     let mut resp = (status, body).into_response();
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control),
-    );
+    let cc = HeaderValue::from_str(cache_control)
+        .unwrap_or_else(|_| HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::CACHE_CONTROL, cc);
     resp
 }
 
-pub(super) fn parse_json_object(body: &Bytes) -> Result<Map<String, Value>> {
+/// Parse a JSON request body into `T`, accepting empty/whitespace bodies as `{}` and
+/// tolerating missing `Content-Type` headers (e.g. `navigator.sendBeacon`).
+pub(super) fn parse_json<T: DeserializeOwned>(body: &Bytes) -> Result<T> {
     if body.len() > MAX_JSON_BODY_BYTES {
         return Err(NotflixError::BadRequest(
             "Invalid JSON body: Request body too large".to_string(),
@@ -226,71 +351,51 @@ pub(super) fn parse_json_object(body: &Bytes) -> Result<Map<String, Value>> {
     }
     let text = std::str::from_utf8(body)
         .map_err(|e| NotflixError::BadRequest(format!("Invalid JSON body: {e}")))?;
-    if text.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    let val: Value = serde_json::from_str(text)
-        .map_err(|e| NotflixError::BadRequest(format!("Invalid JSON body: {e}")))?;
-    match val {
-        Value::Object(map) => Ok(map),
-        _ => Err(NotflixError::BadRequest(
-            "Invalid JSON body: Expected JSON object".to_string(),
-        )),
-    }
+    let trimmed = text.trim();
+    let src = if trimmed.is_empty() { "{}" } else { trimmed };
+    serde_json::from_str(src)
+        .map_err(|e| NotflixError::BadRequest(format!("Invalid JSON body: {e}")))
 }
 
-pub(super) fn value_as_trimmed_string(val: Option<&Value>) -> String {
-    match val {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => b.to_string(),
-        _ => String::new(),
-    }
+/// Serde helper distinguishing omitted JSON keys (`None`), explicit `null` (`Some(None)`),
+/// and present values (`Some(Some(val))`).
+pub(super) fn deserialize_double_option<'de, T, D>(
+    de: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
 }
 
-pub(super) fn required_trimmed_string(map: &Map<String, Value>, key: &str) -> Result<String> {
-    let value = value_as_trimmed_string(map.get(key));
-    if value.is_empty() {
-        return Err(NotflixError::BadRequest(format!("{key} is required")));
-    }
-    Ok(value)
+/// Deserialize a JSON string, number, or boolean into a trimmed `String` (`null`/absent -> `None`).
+pub(super) fn deserialize_opt_lenient_string<'de, D>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Option::<Value>::deserialize(de)? {
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        _ => None,
+    })
 }
 
-pub(super) fn optional_f64_field(
-    map: &Map<String, Value>,
-    key: &str,
-    err_msg: &str,
-) -> Result<Option<f64>> {
-    match map.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(Some)
-            .ok_or_else(|| NotflixError::BadRequest(err_msg.to_string())),
-    }
+pub(super) fn opt_trimmed(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-pub(super) fn optional_f64_or(val: Option<&Value>, default: f64) -> Option<f64> {
-    match val {
-        None | Some(Value::Null) => Some(default),
-        Some(v) => v.as_f64(),
-    }
-}
-
-pub(super) fn optional_bool_or(map: &Map<String, Value>, key: &str, default: bool) -> bool {
-    map.get(key).and_then(Value::as_bool).unwrap_or(default)
-}
-
-pub(super) fn optional_tristate_bool(map: &Map<String, Value>, key: &str) -> Option<bool> {
-    match map.get(key) {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_bool().unwrap_or(false)),
-    }
-}
-
-pub(super) fn require_episode(store: &NotflixStore, episode_id: &str) -> Result<EpisodeNode> {
+pub(super) fn require_episode_for(
+    store: &NotflixStore,
+    episode_id: &str,
+    scope: &UserScope,
+) -> Result<EpisodeNode> {
     store
-        .get_episode(episode_id)?
+        .get_episode_for(episode_id, scope)?
+        .map(|(ep, _)| ep)
         .ok_or_else(|| NotflixError::NotFound("Episode not found".to_string()))
 }
 

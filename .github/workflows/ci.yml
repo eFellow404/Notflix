@@ -47,5 +47,5 @@ jobs:
       - name: Run unit and integration tests
         if: matrix.target != 'x86_64-apple-darwin'
         run: cargo test --verbose
-      - name: Build release binary (${{ matrix.target }})
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build release binaries (${{ matrix.target }})
+        run: cargo build --release --bins --target ${{ matrix.target }}

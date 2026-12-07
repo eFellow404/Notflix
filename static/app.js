@@ -3,6 +3,8 @@ import { state } from "./js/state.js";
 import { initIntro } from "./js/intro.js";
 import { initSidebar, renderSeasonSidebar } from "./js/sidebar.js";
 import { initUpdater } from "./js/updater.js";
+import { applyServerModeUI, checkAuthStatus, initAuth, showAuthGate } from "./js/auth.js";
+import { initUpload, openUploadModal } from "./js/upload.js";
 import {
   backToLibrary,
   initPlayer,
@@ -11,9 +13,11 @@ import {
   refreshCurrentLinksUI,
   saveCurrentProgress,
   seekToTime,
+  stopPlaybackForLogout,
   updatePlayerControlsUI,
 } from "./js/player.js";
 import {
+  clearLibraryView,
   closeOpenModal,
   initLibrary,
   isAnyModalOpen,
@@ -21,10 +25,25 @@ import {
   openAddModal,
 } from "./js/library.js";
 
+function handleLoggedOut() {
+  stopPlaybackForLogout();
+  clearLibraryView();
+}
+
+async function loadAuthenticatedApp() {
+  try {
+    const health = await api("/api/health");
+    state.ffmpegAvailable = Boolean(health.ffmpeg_available);
+  } catch {
+    // Ignore transient health check failure
+  }
+  await loadLibrary();
+}
+
 function wireModules() {
   initIntro({
-    onIntroUpdated: () => renderSeasonSidebar(),
-    onSeekTo: (targetSec, opts) => seekToTime(targetSec, opts),
+    onIntroUpdated: renderSeasonSidebar,
+    onSeekTo: seekToTime,
     onAfterSkipIntro: () => {
       updatePlayerControlsUI();
       saveCurrentProgress({ immediate: true });
@@ -34,27 +53,34 @@ function wireModules() {
   initSidebar({
     onBeforeEpisodeSwitch: () => saveCurrentProgress({ immediate: true }),
     onEpisodeSelected: (episode) => loadEpisode(episode, { autoPlay: true }),
-    onLinksChanged: () => refreshCurrentLinksUI(),
+    onLinksChanged: refreshCurrentLinksUI,
   });
 
   initPlayer({
-    onBackToLibrary: () => loadLibrary(),
+    onBackToLibrary: loadLibrary,
     isAnyModalOpen,
     closeOpenModal,
   });
 
-  initLibrary({
-    onOpenShow: (showId, opts) => openShow(showId, opts),
+  initLibrary({ onOpenShow: openShow });
+
+  initAuth({
+    onAuthenticated: loadAuthenticatedApp,
+    onLoggedOut: handleLoggedOut,
   });
 
-  initUpdater();
+  initUpload({
+    onLibraryChanged: loadLibrary,
+    onOpenServerFolder: openAddModal,
+  });
 
-  // Top-level navigation & add-show triggers
-  byId("brandBtn").addEventListener("click", backToLibrary);
-  byId("navLibraryBtn").addEventListener("click", backToLibrary);
-  byId("watchShowLink").addEventListener("click", backToLibrary);
-  byId("openAddModalBtn").addEventListener("click", openAddModal);
-  byId("emptyAddBtn").addEventListener("click", openAddModal);
+  const handleAddTrigger = () => (state.authEnabled ? openUploadModal() : openAddModal());
+  for (const id of ["brandBtn", "navLibraryBtn", "watchShowLink"]) {
+    byId(id).addEventListener("click", backToLibrary);
+  }
+  for (const id of ["openAddModalBtn", "emptyAddBtn"]) {
+    byId(id).addEventListener("click", handleAddTrigger);
+  }
 }
 
 function restorePreferences() {
@@ -74,13 +100,22 @@ async function init() {
   updatePlayerControlsUI();
 
   try {
-    const health = await api("/api/health");
-    state.ffmpegAvailable = Boolean(health.ffmpeg_available);
+    await checkAuthStatus();
   } catch {
-    // Ignore transient health check failure
+    state.authEnabled = false;
   }
 
-  await loadLibrary();
+  if (state.authEnabled) {
+    applyServerModeUI();
+    if (!state.currentUser) {
+      showAuthGate();
+      return;
+    }
+  } else {
+    initUpdater();
+  }
+
+  await loadAuthenticatedApp();
 }
 
 init();

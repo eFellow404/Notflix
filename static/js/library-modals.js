@@ -1,10 +1,14 @@
 import {
   api,
   byId,
+  clearInputs,
   el,
   encodePath,
   folderBasename,
   pluralize,
+  runBusyWithError,
+  setError,
+  setTogglePair,
   showToast,
   withButtonBusy,
 } from "./utils.js";
@@ -20,40 +24,49 @@ let modalCallbacks = {
 let addModalHandle = null;
 let renameModalHandle = null;
 let deleteModalHandle = null;
+let pendingRenameVisibility = "shared";
 
-export function registerModal({ backdropId, closeIds = [], onClose = null }) {
+export function registerModal({ backdropId, closeIds = [], onClose = null, canClose = null }) {
   const backdrop = byId(backdropId);
-  const close = () => {
+  const open = () => backdrop?.classList.remove("hidden");
+  const close = ({ force = false } = {}) => {
+    if (!force && typeof canClose === "function" && !canClose()) return false;
     backdrop?.classList.add("hidden");
     onClose?.();
+    return true;
   };
   const isOpen = () => Boolean(backdrop && !backdrop.classList.contains("hidden"));
 
   for (const id of closeIds) {
-    byId(id)?.addEventListener("click", close);
+    byId(id)?.addEventListener("click", () => close());
   }
   backdrop?.addEventListener("click", (ev) => {
     if (ev.target === backdrop) close();
   });
 
-  const handle = { backdropId, close, isOpen };
+  const handle = { backdropId, open, close, isOpen };
   registeredModals.push(handle);
   return handle;
 }
 
 export function isAnyModalOpen() {
+  const authGate = byId("authGate");
+  if (authGate && !authGate.classList.contains("hidden")) return true;
   return registeredModals.some((m) => m.isOpen());
 }
 
 export function closeOpenModal() {
-  for (const modal of registeredModals) {
-    if (modal.isOpen()) {
-      modal.close();
-      return true;
-    }
-  }
-  return false;
+  const active = registeredModals.find((m) => m.isOpen());
+  return active ? active.close() : false;
 }
+
+export function closeAllModals({ force = false } = {}) {
+  for (const modal of registeredModals) {
+    if (modal.isOpen()) modal.close({ force });
+  }
+}
+
+const browserHint = (text) => el("div", { className: "muted small browser-empty-hint" }, text);
 
 function updateAddModalFolderLabels(pathStr) {
   const base = folderBasename(pathStr);
@@ -68,18 +81,12 @@ function renderBrowserDirs() {
 
   if (!state.browseDirs.length) {
     browserList.replaceChildren(
-      el(
-        "div",
-        { className: "muted small browser-empty-hint" },
-        "No subfolders here. Click the button below to add this folder."
-      )
+      browserHint("No subfolders here. Click the button below to add this folder.")
     );
     return;
   }
   if (!dirs.length) {
-    browserList.replaceChildren(
-      el("div", { className: "muted small browser-empty-hint" }, `No subfolders match "${q}".`)
-    );
+    browserList.replaceChildren(browserHint(`No subfolders match "${q}".`));
     return;
   }
 
@@ -88,11 +95,7 @@ function renderBrowserDirs() {
     frag.appendChild(
       el(
         "button",
-        {
-          className: "browser-item",
-          type: "button",
-          dataset: { dirPath: dir.path },
-        },
+        { className: "browser-item", type: "button", dataset: { dirPath: dir.path } },
         el("span", null, "📁"),
         el("span", null, dir.name)
       )
@@ -102,12 +105,9 @@ function renderBrowserDirs() {
 }
 
 async function browseDirectory(path = "") {
-  const addModalError = byId("addModalError");
   const browserList = byId("browserList");
-  addModalError.classList.add("hidden");
-  browserList.replaceChildren(
-    el("div", { className: "muted small browser-empty-hint" }, "Loading folders…")
-  );
+  setError("addModalError", "");
+  browserList.replaceChildren(browserHint("Loading folders…"));
 
   try {
     const query = path ? `?path=${encodeURIComponent(path)}` : "";
@@ -115,9 +115,10 @@ async function browseDirectory(path = "") {
     state.browseParent = data.parent;
     state.browseDirs = data.directories || [];
     byId("folderPathInput").value = data.path;
-    const browserCurrentPath = byId("browserCurrentPath");
-    browserCurrentPath.textContent = data.path;
-    browserCurrentPath.title = data.path;
+
+    const currentPath = byId("browserCurrentPath");
+    currentPath.textContent = data.path;
+    currentPath.title = data.path;
     byId("browseUpBtn").disabled = !data.parent;
     byId("browserFilterInput").value = "";
     updateAddModalFolderLabels(data.path);
@@ -137,68 +138,74 @@ async function browseDirectory(path = "") {
     renderBrowserDirs();
   } catch (err) {
     browserList.replaceChildren();
-    addModalError.textContent = err.message;
-    addModalError.classList.remove("hidden");
+    setError("addModalError", err.message);
   }
 }
 
 export async function openAddModal() {
-  byId("addModalError").classList.add("hidden");
-  byId("showNameInput").value = "";
-  byId("browserFilterInput").value = "";
-  byId("addModalBackdrop").classList.remove("hidden");
+  setError("addModalError", "");
+  clearInputs(["showNameInput", "browserFilterInput"]);
+  addModalHandle?.open();
   const folderPathInput = byId("folderPathInput");
-  const startPath = state.lastAddedParent || folderPathInput.value.trim();
-  await browseDirectory(startPath);
+  await browseDirectory(state.lastAddedParent || folderPathInput.value.trim());
   folderPathInput.focus();
 }
 
 async function confirmAddShow() {
-  const folderPathInput = byId("folderPathInput");
-  const folderPath = folderPathInput.value.trim();
+  const folderPath = byId("folderPathInput").value.trim();
   const customName = byId("showNameInput").value.trim();
-  const addModalError = byId("addModalError");
-  const confirmBtn = byId("confirmAddShowBtn");
-
   if (!folderPath) {
-    addModalError.textContent = "Please choose or enter a folder path.";
-    addModalError.classList.remove("hidden");
+    setError("addModalError", "Please choose or enter a folder path.");
     return;
   }
 
-  addModalError.classList.add("hidden");
-  await withButtonBusy(confirmBtn, "Scanning…", async () => {
-    try {
-      const res = await api("/api/shows", {
-        method: "POST",
-        body: JSON.stringify({ folder_path: folderPath, name: customName || null }),
-      });
-      state.lastAddedParent = state.browseParent || "";
-      addModalHandle?.close();
-      showToast(
-        `Added "${res.show.name}" (${pluralize(res.linked_list.length, "episode")})`,
-        "success"
-      );
-      await modalCallbacks.onLibraryChanged();
-      if (res.linked_list.length > 0) {
-        await modalCallbacks.onOpenShow(res.show.id, { autoPlay: false });
-      }
-    } catch (err) {
-      addModalError.textContent = err.message;
-      addModalError.classList.remove("hidden");
+  await runBusyWithError(byId("confirmAddShowBtn"), "Scanning…", "addModalError", async () => {
+    const res = await api("/api/shows", {
+      method: "POST",
+      body: JSON.stringify({ folder_path: folderPath, name: customName || null }),
+    });
+    state.lastAddedParent = state.browseParent || "";
+    addModalHandle?.close();
+    showToast(
+      `Added "${res.show.name}" (${pluralize(res.linked_list.length, "episode")})`,
+      "success"
+    );
+    await modalCallbacks.onLibraryChanged();
+    if (res.linked_list.length > 0) {
+      await modalCallbacks.onOpenShow(res.show.id, { autoPlay: false });
     }
   });
-  updateAddModalFolderLabels(folderPathInput.value.trim());
+}
+
+function setRenameVisibility(vis) {
+  pendingRenameVisibility = vis === "private" ? "private" : "shared";
+  setTogglePair("renameVisSharedBtn", "renameVisPrivateBtn", pendingRenameVisibility === "shared");
 }
 
 export function openRenameModal(showId) {
   const show = state.shows.find((s) => s.id === showId);
   if (!show) return;
   state.pendingRenameShowId = showId;
+
   const input = byId("renameShowInput");
   input.value = show.name;
-  byId("renameModalError").classList.add("hidden");
-  byId("renameModalBackdrop").classList.remove("hidden");
+
+  const titleEl = byId("renameModalTitle");
+  const saveBtn = byId("confirmRenameShowBtn");
+  const visField = byId("renameVisibilityField");
+  if (state.authEnabled) {
+    if (titleEl) titleEl.textContent = show.media_type === "movie" ? "Edit Movie" : "Edit Show";
+    if (saveBtn) saveBtn.textContent = "Save Changes";
+    visField?.classList.remove("hidden");
+    setRenameVisibility(show.visibility || "shared");
+  } else {
+    if (titleEl) titleEl.textContent = "Rename Show";
+    if (saveBtn) saveBtn.textContent = "Save Name";
+    visField?.classList.add("hidden");
+  }
+
+  setError("renameModalError", "");
+  renameModalHandle?.open();
   input.focus();
   input.select();
 }
@@ -206,26 +213,25 @@ export function openRenameModal(showId) {
 async function confirmRenameShow() {
   const showId = state.pendingRenameShowId;
   const newName = byId("renameShowInput").value.trim();
-  const renameModalError = byId("renameModalError");
   if (!showId || !newName) {
-    renameModalError.textContent = "Please enter a show name.";
-    renameModalError.classList.remove("hidden");
+    setError("renameModalError", "Please enter a name.");
     return;
   }
-  const btn = byId("confirmRenameShowBtn");
-  await withButtonBusy(btn, null, async () => {
-    try {
-      await api(`/api/shows/${encodePath(showId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name: newName }),
-      });
-      renameModalHandle?.close();
-      showToast(`Renamed show to "${newName}"`, "success");
-      await modalCallbacks.onLibraryChanged();
-    } catch (err) {
-      renameModalError.textContent = err.message;
-      renameModalError.classList.remove("hidden");
-    }
+
+  await runBusyWithError(byId("confirmRenameShowBtn"), null, "renameModalError", async () => {
+    const payload = state.authEnabled
+      ? { name: newName, visibility: pendingRenameVisibility }
+      : { name: newName };
+    await api(`/api/shows/${encodePath(showId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    renameModalHandle?.close();
+    showToast(
+      state.authEnabled ? `Updated "${newName}"` : `Renamed show to "${newName}"`,
+      "success"
+    );
+    await modalCallbacks.onLibraryChanged();
   });
 }
 
@@ -233,16 +239,26 @@ export function openDeleteModal(showId) {
   const show = state.shows.find((s) => s.id === showId);
   if (!show) return;
   state.pendingDeleteShowId = showId;
+
+  const titleEl = byId("confirmModalTitle");
+  if (titleEl) titleEl.textContent = show.media_type === "movie" ? "Remove Movie" : "Remove Show";
   byId("confirmModalMessage").textContent = `Remove "${show.name}" from your Notflix library?`;
-  byId("confirmModalBackdrop").classList.remove("hidden");
+
+  const subtext = byId("confirmModalSubtext");
+  if (subtext) {
+    subtext.textContent = show.is_managed_upload
+      ? "Uploaded files for this item will be permanently removed from the server."
+      : "Your video files on disk will not be modified or deleted.";
+  }
+
+  deleteModalHandle?.open();
   byId("cancelConfirmModalBtn").focus();
 }
 
 async function confirmDeleteShow() {
   const showId = state.pendingDeleteShowId;
   if (!showId) return;
-  const btn = byId("confirmDeleteShowBtn");
-  await withButtonBusy(btn, null, async () => {
+  await withButtonBusy(byId("confirmDeleteShowBtn"), null, async () => {
     try {
       await api(`/api/shows/${encodePath(showId)}`, { method: "DELETE" });
       deleteModalHandle?.close();
@@ -261,7 +277,6 @@ export function initLibraryModals(hooks = {}) {
     backdropId: "addModalBackdrop",
     closeIds: ["closeAddModalBtn", "cancelAddModalBtn"],
   });
-
   renameModalHandle = registerModal({
     backdropId: "renameModalBackdrop",
     closeIds: ["closeRenameModalBtn", "cancelRenameModalBtn"],
@@ -269,7 +284,6 @@ export function initLibraryModals(hooks = {}) {
       state.pendingRenameShowId = null;
     },
   });
-
   deleteModalHandle = registerModal({
     backdropId: "confirmModalBackdrop",
     closeIds: ["closeConfirmModalBtn", "cancelConfirmModalBtn"],
@@ -278,28 +292,29 @@ export function initLibraryModals(hooks = {}) {
     },
   });
 
-  // Delegated folder browser directory clicks
   byId("browserList").addEventListener("click", (ev) => {
     const btn = ev.target.closest("[data-dir-path]");
-    if (!btn) return;
-    browseDirectory(btn.dataset.dirPath);
+    if (btn) browseDirectory(btn.dataset.dirPath);
   });
 
   const folderPathInput = byId("folderPathInput");
-  byId("browseGoBtn").addEventListener("click", () => browseDirectory(folderPathInput.value.trim()));
+  const openCurrentPath = () => browseDirectory(folderPathInput.value.trim());
+  byId("browseGoBtn").addEventListener("click", openCurrentPath);
   byId("browseHomeBtn").addEventListener("click", () => browseDirectory(""));
+  byId("browseUpBtn").addEventListener("click", () => {
+    if (state.browseParent) browseDirectory(state.browseParent);
+  });
   folderPathInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") browseDirectory(folderPathInput.value.trim());
+    if (ev.key === "Enter") openCurrentPath();
   });
   byId("showNameInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") confirmAddShow();
   });
-  byId("browseUpBtn").addEventListener("click", () => {
-    if (state.browseParent) browseDirectory(state.browseParent);
-  });
   byId("browserFilterInput").addEventListener("input", renderBrowserDirs);
   byId("confirmAddShowBtn").addEventListener("click", confirmAddShow);
 
+  byId("renameVisSharedBtn")?.addEventListener("click", () => setRenameVisibility("shared"));
+  byId("renameVisPrivateBtn")?.addEventListener("click", () => setRenameVisibility("private"));
   byId("renameShowInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") confirmRenameShow();
   });

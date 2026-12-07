@@ -16,6 +16,9 @@ pub enum NotflixError {
     BadRequest(String),
 
     #[error("{0}")]
+    Unauthorized(String),
+
+    #[error("{0}")]
     Forbidden(String),
 
     #[error("{0}")]
@@ -23,6 +26,15 @@ pub enum NotflixError {
 
     #[error("{0}")]
     Conflict(String),
+
+    #[error("{0}")]
+    PayloadTooLarge(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
+
+    #[error("{0}")]
+    InsufficientStorage(String),
 
     #[error("Database error: {0}")]
     Database(#[from] rusqlite::Error),
@@ -38,9 +50,13 @@ impl NotflixError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::InsufficientStorage(_) => StatusCode::INSUFFICIENT_STORAGE,
             Self::Database(_) | Self::Io(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }

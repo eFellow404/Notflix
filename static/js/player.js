@@ -5,6 +5,7 @@ import {
   formatTime,
   hasValidIntro,
   hasValidOutro,
+  setHidden,
   showToast,
 } from "./utils.js";
 import { describeEpisodePosition, findGroupKeyForEpisode } from "./seasons.js";
@@ -49,6 +50,8 @@ let callbacks = {
   closeOpenModal: () => false,
 };
 
+const isMovieMode = () => state.activeShow?.media_type === "movie";
+
 export function seekToTime(targetSec, { autoPlay = null } = {}) {
   const video = byId("videoPlayer");
   const dur = getEffectiveDuration(video);
@@ -59,9 +62,7 @@ export function seekToTime(targetSec, { autoPlay = null } = {}) {
     return;
   }
   video.currentTime = clamped;
-  if (autoPlay === true) {
-    video.play().catch(() => {});
-  }
+  if (autoPlay === true) video.play().catch(() => {});
   updateTimeAndSeekUI();
   updateSkipIntroVisibility();
 }
@@ -70,8 +71,7 @@ export function setView(viewName) {
   state.view = viewName;
   const isLibrary = viewName === "library";
   byId("libraryView").classList.toggle("hidden", !isLibrary);
-  byId("watchView").classList.toggle("hidden", isLibrary);
-  byId("navLibraryBtn").classList.toggle("hidden", isLibrary);
+  setHidden(["watchView", "navLibraryBtn"], isLibrary);
 }
 
 function cancelAutoplayCountdown() {
@@ -86,7 +86,7 @@ function cancelAutoplayCountdown() {
 
 function startAutoplayCountdown() {
   cancelAutoplayCountdown();
-  if (!state.autoplayNext || !state.currentEpisode || !state.currentEpisode.next_id) return;
+  if (!state.autoplayNext || !state.currentEpisode?.next_id) return;
   state.autoplayCountdown = 5;
   byId("upNextLabel").textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
   state.autoplayTimer = setInterval(() => {
@@ -103,6 +103,12 @@ function startAutoplayCountdown() {
 export function refreshCurrentLinksUI() {
   const ep = state.currentEpisode;
   if (!ep || !state.linkedList) return;
+  if (isMovieMode()) {
+    setHidden(["quickNextBtn", "ctrlNextEpBtn"], true);
+    byId("watchPositionLabel").textContent = "";
+    byId("metaAdjacent").textContent = "Standalone Movie";
+    return;
+  }
   byId("watchPositionLabel").textContent = describeEpisodePosition(
     ep,
     state.linkedList,
@@ -119,72 +125,65 @@ export function refreshCurrentLinksUI() {
   nextEpBtn.disabled = !nextNode;
   nextEpBtn.textContent = nextNode ? `Next: ${nextNode.display_code} →` : "End of Show";
 
-  const quickNextBtn = byId("quickNextBtn");
-  const ctrlNextEpBtn = byId("ctrlNextEpBtn");
   if (nextNode) {
     byId("quickNextTitle").textContent = nextNode.display_code;
-    quickNextBtn.classList.remove("hidden");
     byId("upNextTitle").textContent = `${nextNode.display_code} · ${nextNode.title}`;
-    ctrlNextEpBtn.classList.remove("hidden");
-  } else {
-    quickNextBtn.classList.add("hidden");
-    ctrlNextEpBtn.classList.add("hidden");
   }
+  setHidden(["quickNextBtn", "ctrlNextEpBtn"], !nextNode);
 }
 
 export function loadEpisode(episode, { autoPlay = true, forceStartZero = false } = {}) {
   cancelAutoplayCountdown();
   const canonical = getEpisodeById(episode.id) || episode;
-  state.currentEpisode = canonical;
-  state.upNextDismissedFor = null;
-  state.autoPlayOnLoad = autoPlay;
-  state.remuxMode = false;
-  state.remuxOffsetSec = 0;
-  state.pendingRemuxSeekSec = null;
-  state.audioTracks = [];
-  state.activeAudioIndex = 0;
-  state.needsRemuxHint = false;
-  clearVideoSubtitles();
-  updateAudioButtonUI();
-
-  // Auto-follow the playing episode's season group
-  const targetGroupKey = findGroupKeyForEpisode(state.episodeGroups, canonical.id);
-  if (targetGroupKey && state.activeGroupKey !== targetGroupKey) {
-    state.activeGroupKey = targetGroupKey;
-  }
-
-  byId("playerErrorBanner").classList.add("hidden");
-  byId("upNextCard").classList.add("hidden");
-  byId("skipIntroOverlay").classList.add("hidden");
-  byId("introEditorBar").classList.add("hidden");
-  byId("introEditorError").classList.add("hidden");
-
   let startAt = 0;
   if (!forceStartZero && canonical.position_sec > 1) {
     const nearEnd =
       canonical.duration_sec > 0 && canonical.position_sec >= canonical.duration_sec * 0.95;
     startAt = nearEnd ? 0 : canonical.position_sec;
   }
-  state.pendingSeekSec = startAt;
 
-  byId("watchShowLink").textContent = state.activeShow.name;
-  byId("watchPositionLabel").textContent = describeEpisodePosition(
-    canonical,
-    state.linkedList,
-    state.episodeGroups
+  Object.assign(state, {
+    currentEpisode: canonical,
+    upNextDismissedFor: null,
+    autoPlayOnLoad: autoPlay,
+    remuxMode: false,
+    remuxOffsetSec: 0,
+    pendingRemuxSeekSec: null,
+    audioTracks: [],
+    activeAudioIndex: 0,
+    needsRemuxHint: false,
+    pendingSeekSec: startAt,
+  });
+  clearVideoSubtitles();
+  updateAudioButtonUI();
+
+  const targetGroupKey = findGroupKeyForEpisode(state.episodeGroups, canonical.id);
+  if (targetGroupKey && state.activeGroupKey !== targetGroupKey) {
+    state.activeGroupKey = targetGroupKey;
+  }
+
+  setHidden(
+    ["playerErrorBanner", "upNextCard", "skipIntroOverlay", "introEditorBar", "introEditorError"],
+    true
   );
-  byId("watchEpCode").textContent = canonical.display_code;
-  byId("watchEpTitle").textContent = canonical.title;
-  byId("stageShowTitle").textContent = state.activeShow.name;
-  byId("stageEpTitle").textContent = `${canonical.display_code} · ${canonical.title}`;
+
+  const isMovie = isMovieMode();
+  byId("watchShowLink").textContent = state.activeShow.name;
+  byId("watchEpCode").textContent = isMovie ? "" : canonical.display_code;
+  byId("watchEpTitle").textContent = isMovie ? state.activeShow.name : canonical.title;
+  byId("stageShowTitle").textContent = isMovie ? "Movie" : state.activeShow.name;
+  byId("stageEpTitle").textContent = isMovie
+    ? state.activeShow.name
+    : `${canonical.display_code} · ${canonical.title}`;
 
   const metaRelativePath = byId("metaRelativePath");
   metaRelativePath.textContent = canonical.relative_path;
   metaRelativePath.title = canonical.file_path;
-  byId("metaSortReason").textContent = `${canonical.sort_reason} (${Math.round(canonical.confidence * 100)}%)`;
+  byId("metaSortReason").textContent = isMovie
+    ? "Standalone Movie"
+    : `${canonical.sort_reason} (${Math.round(canonical.confidence * 100)}%)`;
 
   refreshCurrentLinksUI();
-
   byId("saveStatusPill").textContent =
     startAt > 1 ? `Resuming ${formatTime(startAt)}` : "Starting at 0:00";
 
@@ -193,12 +192,10 @@ export function loadEpisode(episode, { autoPlay = true, forceStartZero = false }
   videoPlayer.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
   videoPlayer.load();
 
-  const tracksToken = ++state.tracksRequestToken;
-  loadEpisodeTracks(canonical.id, tracksToken);
-
-  refreshIntroUI();
+  loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
+  if (!isMovie) refreshIntroUI();
   updatePlayerControlsUI();
-  renderSeasonSidebar({ scrollToActive: true });
+  if (!isMovie) renderSeasonSidebar({ scrollToActive: true });
 }
 
 export async function openShow(showId, opts = {}) {
@@ -207,9 +204,11 @@ export async function openShow(showId, opts = {}) {
     const data = await api(`/api/shows/${encodedId}?autosync=1`);
     state.activeShow = data.show;
     setLinkedList(data.linked_list);
+
+    const isMovie = isMovieMode();
+    byId("watchView").classList.toggle("movie-mode", isMovie);
     resetSidebarFilters();
-    byId("detailsPanel").classList.add("hidden");
-    byId("shortcutsPanel").classList.add("hidden");
+    setHidden(["detailsPanel", "shortcutsPanel"], true);
     byId("toggleDetailsBtn").setAttribute("aria-expanded", "false");
     byId("toggleShortcutsBtn").setAttribute("aria-expanded", "false");
     setView("watch");
@@ -218,7 +217,7 @@ export async function openShow(showId, opts = {}) {
       showToast(`Folder updated: +${data.diff.added} / -${data.diff.removed} files`, "success");
     }
 
-    if (opts.advanceNextImmediately) {
+    if (opts.advanceNextImmediately && !isMovie) {
       const nextData = await api(`/api/shows/${encodedId}/next`, { method: "POST", body: "{}" });
       setLinkedList(nextData.linked_list);
     }
@@ -226,20 +225,20 @@ export async function openShow(showId, opts = {}) {
     const current = getEpisodeById(state.linkedList.current_id) || state.linkedList.episodes[0];
     if (!current) {
       showToast("No playable video files found in this folder.");
-      renderSeasonSidebar();
+      if (!isMovie) renderSeasonSidebar();
       return;
     }
 
     state.activeGroupKey = findGroupKeyForEpisode(state.episodeGroups, current.id);
     loadEpisode(current, { autoPlay: Boolean(opts.autoPlay) });
 
-    // Automatically run intro detection once for multi-episode shows not yet scanned
+    // Automatically run intro detection once for multi-episode TV shows not yet scanned
     const eps = state.linkedList.episodes || [];
-    const anyIntro = eps.some((ep) => hasValidIntro(ep));
-    if (eps.length >= 2 && !state.activeShow.intro_scanned_at && !anyIntro) {
+    if (!isMovie && eps.length >= 2 && !state.activeShow.intro_scanned_at && !eps.some(hasValidIntro)) {
       runIntroDetection(state.activeShow.id, { force: false, silent: true });
     }
   } catch (err) {
+    if (err.status === 401 && state.authEnabled) return;
     showToast(`Could not open show: ${err.message}`);
   }
 }
@@ -255,7 +254,6 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
   const video = byId("videoPlayer");
   const pos = getEffectiveTime(video);
   const dur = getEffectiveDuration(video);
-
   const payload = {
     position_sec: Math.max(0, Number.isFinite(pos) ? pos : ep.position_sec),
     duration_sec: dur > 0 ? dur : null,
@@ -266,26 +264,19 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
   const endpoint = `/api/episodes/${encodePath(ep.id)}/progress`;
 
   if (useBeacon && navigator.sendBeacon) {
-    const blob = new Blob([JSON.stringify(payload)], { type: "application/json" });
-    navigator.sendBeacon(endpoint, blob);
+    navigator.sendBeacon(endpoint, new Blob([JSON.stringify(payload)], { type: "application/json" }));
     return;
   }
 
   try {
-    const res = await api(endpoint, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    });
+    const res = await api(endpoint, { method: "PATCH", body: JSON.stringify(payload) });
     const updated = res.episode;
     updateEpisodeInState(updated);
     byId("saveStatusPill").textContent = `Saved ${formatTime(updated.position_sec)}`;
 
-    // Live-update active episode progress bar in sidebar without full re-render
-    const escapedId =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(String(updated.id))
-        : String(updated.id);
-    const bar = byId("episodeList").querySelector(`[data-ep-progress="${escapedId}"]`);
+    const bar = byId("episodeList").querySelector(
+      `[data-ep-progress="${CSS.escape(String(updated.id))}"]`
+    );
     if (bar) {
       bar.style.width = `${updated.progress_percent}%`;
       bar.classList.toggle("complete", Boolean(updated.watched));
@@ -321,139 +312,169 @@ async function stepEpisode(direction) {
 export const goNextEpisode = () => stepEpisode("next");
 export const goPrevEpisode = () => stepEpisode("prev");
 
-export async function backToLibrary() {
-  if (state.view === "library") return;
+function teardownWatchView({ clearSrc = false } = {}) {
   cancelAutoplayCountdown();
   clearControlsTimers();
   state.introScanToken += 1;
   state.introScanning = false;
   exitFullscreenSafe();
-  await saveCurrentProgress({ immediate: true });
-  byId("videoPlayer").pause();
+  const video = byId("videoPlayer");
+  if (video) {
+    video.pause();
+    if (clearSrc) {
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+  byId("watchView")?.classList.remove("movie-mode");
   setView("library");
+}
+
+export function stopPlaybackForLogout() {
+  state.activeShow = null;
+  state.currentEpisode = null;
+  teardownWatchView({ clearSrc: true });
+}
+
+export async function backToLibrary() {
+  if (state.view === "library") return;
+  await saveCurrentProgress({ immediate: true });
+  teardownWatchView();
   await callbacks.onBackToLibrary();
 }
 
 /* ==================== VIDEO EVENT BINDINGS ==================== */
 
+function onLoadedMetadata() {
+  const video = byId("videoPlayer");
+  if (!state.remuxMode && state.pendingSeekSec > 0) {
+    const maxSeek = Math.max(0, (video.duration || state.pendingSeekSec) - 0.5);
+    video.currentTime = Math.min(state.pendingSeekSec, maxSeek);
+  }
+  state.pendingSeekSec = null;
+
+  syncSubtitleTrackModes();
+  if (isMovieMode()) {
+    setHidden(["seekIntroRange", "seekOutroMarker", "skipIntroOverlay"], true);
+  } else {
+    updateSeekIntroHighlight();
+    updateSkipIntroVisibility();
+  }
+  updatePlayerControlsUI();
+
+  if (state.autoPlayOnLoad) {
+    video.play().catch(() => {
+      // Autoplay blocked by browser policy; user can click play
+    });
+  }
+}
+
+function onTimeUpdate() {
+  const video = byId("videoPlayer");
+  saveCurrentProgress({ immediate: false });
+  updateTimeAndSeekUI();
+
+  if (isMovieMode()) return;
+
+  const dur = getEffectiveDuration(video);
+  const cur = getEffectiveTime(video);
+  const ep = state.currentEpisode;
+  if (ep?.next_id && Number.isFinite(dur) && dur > 0) {
+    const hasOutro = hasValidOutro(ep, dur);
+    const shouldShow = hasOutro ? cur >= ep.outro_start_sec : dur > 45 && dur - cur <= 15;
+    const shouldHide = hasOutro ? cur < ep.outro_start_sec - 1 : dur - cur > 16;
+    const upNextCard = byId("upNextCard");
+
+    if (shouldShow && state.upNextDismissedFor !== ep.id) {
+      upNextCard.classList.remove("hidden");
+    } else if (shouldHide) {
+      upNextCard.classList.add("hidden");
+      cancelAutoplayCountdown();
+    }
+  }
+  updateSkipIntroVisibility();
+}
+
+function onPause() {
+  saveCurrentProgress({ immediate: true });
+  updateTransportStateUI();
+  byId("playerStage").classList.remove("controls-hidden");
+  if (state.controlsHideTimer) {
+    clearTimeout(state.controlsHideTimer);
+    state.controlsHideTimer = null;
+  }
+}
+
+async function onEnded() {
+  await saveCurrentProgress({ immediate: true, watched: true });
+  updatePlayerControlsUI();
+  byId("skipIntroOverlay").classList.add("hidden");
+  byId("playerStage").classList.remove("controls-hidden");
+  if (!isMovieMode()) {
+    renderSeasonSidebar();
+    if (state.currentEpisode?.next_id) {
+      byId("upNextCard").classList.remove("hidden");
+      startAutoplayCountdown();
+    }
+  }
+}
+
+function onVideoError() {
+  byId("playerSpinner").classList.add("hidden");
+  const ep = state.currentEpisode;
+  if (!ep) return;
+  byId("playerErrorBanner").classList.remove("hidden");
+  byId("playerErrorPath").textContent = ep.file_path;
+  byId("playerErrorMsg").textContent = state.ffmpegAvailable
+    ? "Your browser could not natively decode this DVD rip's codec (common with raw .vob, .avi, or AC3 audio). Remuxing to H.264/AAC .mp4 will make it play smoothly in-browser."
+    : "Your browser could not natively decode this file's container/codec (common with raw .vob, .avi, or AC3 audio tracks). Convert or remux to H.264/AAC .mp4 (e.g. via HandBrake or ffmpeg) for direct browser playback.";
+}
+
+function saveProgressBeacon() {
+  if (state.view === "watch" && state.currentEpisode) {
+    saveCurrentProgress({ immediate: true, useBeacon: true });
+  }
+}
+
 function bindVideoEvents() {
   const video = byId("videoPlayer");
   const spinner = byId("playerSpinner");
-  const stage = byId("playerStage");
-  const upNextCard = byId("upNextCard");
 
-  video.addEventListener("loadstart", () => spinner.classList.remove("hidden"));
-  video.addEventListener("waiting", () => spinner.classList.remove("hidden"));
-  video.addEventListener("canplay", () => spinner.classList.add("hidden"));
-  video.addEventListener("playing", () => spinner.classList.add("hidden"));
+  for (const [ev, hide] of [
+    ["loadstart", false],
+    ["waiting", false],
+    ["canplay", true],
+    ["playing", true],
+  ]) {
+    video.addEventListener(ev, () => spinner.classList.toggle("hidden", hide));
+  }
 
-  video.addEventListener("loadedmetadata", () => {
-    if (!state.remuxMode && state.pendingSeekSec !== null && state.pendingSeekSec > 0) {
-      const maxSeek = Math.max(0, (video.duration || state.pendingSeekSec) - 0.5);
-      video.currentTime = Math.min(state.pendingSeekSec, maxSeek);
-    }
-    state.pendingSeekSec = null;
-
-    syncSubtitleTrackModes();
-    updateSeekIntroHighlight();
-    updateSkipIntroVisibility();
-    updatePlayerControlsUI();
-
-    if (state.autoPlayOnLoad) {
-      video.play().catch(() => {
-        // Autoplay blocked by browser policy; user can click play
-      });
-    }
-  });
-
-  video.addEventListener("timeupdate", () => {
-    saveCurrentProgress({ immediate: false });
-    updateTimeAndSeekUI();
-
-    const dur = getEffectiveDuration(video);
-    const cur = getEffectiveTime(video);
-    const ep = state.currentEpisode;
-    if (ep && ep.next_id && Number.isFinite(dur) && dur > 0) {
-      const hasOutro = hasValidOutro(ep, dur);
-      const shouldShowUpNext = hasOutro ? cur >= ep.outro_start_sec : dur > 45 && dur - cur <= 15;
-      const shouldHideUpNext = hasOutro ? cur < ep.outro_start_sec - 1 : dur - cur > 16;
-
-      if (shouldShowUpNext && state.upNextDismissedFor !== ep.id) {
-        upNextCard.classList.remove("hidden");
-      } else if (shouldHideUpNext) {
-        upNextCard.classList.add("hidden");
-        cancelAutoplayCountdown();
-      }
-    }
-    updateSkipIntroVisibility();
-  });
-
+  video.addEventListener("loadedmetadata", onLoadedMetadata);
+  video.addEventListener("timeupdate", onTimeUpdate);
   video.addEventListener("progress", updateTimeAndSeekUI);
-
+  video.addEventListener("volumechange", updateTransportStateUI);
+  video.addEventListener("pause", onPause);
+  video.addEventListener("ended", onEnded);
+  video.addEventListener("error", onVideoError);
   video.addEventListener("play", () => {
     updateTransportStateUI();
     showControlsTemporarily();
   });
-
-  video.addEventListener("pause", () => {
-    saveCurrentProgress({ immediate: true });
-    updateTransportStateUI();
-    stage.classList.remove("controls-hidden");
-    if (state.controlsHideTimer) {
-      clearTimeout(state.controlsHideTimer);
-      state.controlsHideTimer = null;
-    }
-  });
-
-  video.addEventListener("volumechange", updateTransportStateUI);
-
   video.addEventListener("seeked", () => {
     saveCurrentProgress({ immediate: true });
     updateTimeAndSeekUI();
     updateSkipIntroVisibility();
   });
 
-  video.addEventListener("ended", async () => {
-    await saveCurrentProgress({ immediate: true, watched: true });
-    updatePlayerControlsUI();
-    byId("skipIntroOverlay").classList.add("hidden");
-    stage.classList.remove("controls-hidden");
-    renderSeasonSidebar();
-    if (state.currentEpisode && state.currentEpisode.next_id) {
-      upNextCard.classList.remove("hidden");
-      startAutoplayCountdown();
-    }
-  });
-
-  video.addEventListener("error", () => {
-    spinner.classList.add("hidden");
-    const ep = state.currentEpisode;
-    if (!ep) return;
-    byId("playerErrorBanner").classList.remove("hidden");
-    byId("playerErrorPath").textContent = ep.file_path;
-    byId("playerErrorMsg").textContent = state.ffmpegAvailable
-      ? "Your browser could not natively decode this DVD rip's codec (common with raw .vob, .avi, or AC3 audio). Remuxing to H.264/AAC .mp4 will make it play smoothly in-browser."
-      : "Your browser could not natively decode this file's container/codec (common with raw .vob, .avi, or AC3 audio tracks). Convert or remux to H.264/AAC .mp4 (e.g. via HandBrake or ffmpeg) for direct browser playback.";
-  });
-
-  window.addEventListener("beforeunload", () => {
-    if (state.view === "watch" && state.currentEpisode) {
-      saveCurrentProgress({ immediate: true, useBeacon: true });
-    }
-  });
-
+  window.addEventListener("beforeunload", saveProgressBeacon);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden" && state.view === "watch" && state.currentEpisode) {
-      saveCurrentProgress({ immediate: true, useBeacon: true });
-    }
+    if (document.visibilityState === "hidden") saveProgressBeacon();
   });
 }
 
 export function initPlayer(hooks = {}) {
   callbacks = { ...callbacks, ...hooks };
-  initPlayerTracks({
-    onControlsUpdate: updatePlayerControlsUI,
-  });
+  initPlayerTracks({ onControlsUpdate: updatePlayerControlsUI });
   initPlayerControls({
     seekToTime,
     saveCurrentProgress,

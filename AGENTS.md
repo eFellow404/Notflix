@@ -17,20 +17,21 @@ This document is the authoritative reference for future AI agents and contributo
 | --- | --- |
 | `build.rs` | Embeds 7-char `NOTFLIX_BUILD_SHA` at compile time |
 | `src/lib.rs` | Crate exports (`VERSION`, `BUILD_SHA`, `open_browser`, `strip_windows_verbatim_prefix`) |
-| `src/main.rs` | CLI (`clap`), startup `.old` cleanup, startup auto-update + seamless self-relaunch, background `ffmpeg`/`ffprobe` provisioning, auto-open browser, Axum server bootstrap |
+| `src/main.rs` | Local `notflix` CLI (`clap`), startup `.old` cleanup, startup auto-update + seamless self-relaunch, background `ffmpeg`/`ffprobe` provisioning, auto-open browser, Axum server bootstrap |
+| `src/bin/notflix-server.rs` | Dedicated headless multi-user `notflix-server` CLI (`--host`, `--port`, `--media-root`, `--db`, `--signup-passcode`, `--min-free-gb`, `--default-quota-gb`, `--trust-proxy`, plus `user` & `passcode` admin subcommands) |
 | `src/util.rs` | Path canonicalization, Windows `\\?\` stripping, `~` expansion, timeout-safe subprocess runner (non-blocking on grandchild pipes), cross-platform `open_browser` |
 | `src/error.rs` | `NotflixError` & HTTP error responses |
 | `src/intelligence/` | Recursive folder scanning & intelligent DVD-rip episode ordering (`mod.rs`, `patterns.rs`, `consensus.rs`) |
 | `src/linked_list.rs` | Arena-backed `EpisodeLinkedList` doubly linked list (`head`, `tail`, `current`, `prev`/`next`, `free_list` O(1) reuse) |
-| `src/storage/` | SQLite WAL persistence (`mod.rs`, `schema.rs`, `shows.rs`, `episodes.rs`, `history.rs`): non-destructive `ALTER TABLE` migrations, lock-free disk rescanning, portable JSON watch-history export/import |
+| `src/storage/` | SQLite WAL persistence (`mod.rs`, `schema.rs`, `users.rs`, `uploads.rs`, `shows.rs`, `episodes.rs`, `history.rs`): non-destructive `ALTER TABLE` migrations, multi-user accounts/sessions/passcode settings, `UserScope` per-user watch state & visibility filtering, upload sessions, lock-free disk rescanning, portable JSON watch-history export/import |
 | `src/ffmpeg_bin.rs` | Managed `ffmpeg`/`ffprobe` binary resolution (`NOTFLIX_FFMPEG_PATH`/`NOTFLIX_FFPROBE_PATH` → system `PATH` → `~/.notflix/bin/`), background first-run downloader with ELF/Mach-O/PE magic-byte validation, atomic `.part` staging, stale partial cleanup, and offline-safe status tracking |
 | `src/media/` | Media delivery & inspection (`mod.rs`, `streaming.rs`, `probe.rs`, `artwork.rs`): HTTP 206 byte-range video streaming (256 KiB chunks), `ffprobe` audio stream inspection, on-the-fly `ffmpeg` fragmented-MP4 audio remux streaming, show poster & episode thumbnail discovery/caching |
 | `src/subtitles.rs` | Subtitle `.srt`/`.vtt` discovery (same folder + `Subs/`/`Subtitles/` + nested stem folders), language/tag parsing, pure-Rust SRT→WebVTT conversion (UTF-8 & Latin-1) |
 | `src/chapters/` | Pure-Rust MKV (EBML) and MP4 (`chpl`/`trak`) chapter parser + intro & outro chapter classifiers (`mod.rs`, `mkv.rs`, `mp4.rs`) |
 | `src/intro_detector/` | Modular intro & outro fingerprinting (`mod.rs`, `audio.rs`, `matching/{mod,pairwise,consensus,template}.rs`): 24-band Goertzel + CMN audio vectors (with short-episode scan cap), 5s block cross-episode discovery, adaptive background thresholding, exact multi-episode consensus (`P(k)`) boundary refinement, two-phase `IntroTemplate` discovery & windowed (`offset_sec`) extrapolation, tail outro matching |
 | `src/updater/` | Dual-mode offline-safe updater (`mod.rs`, `backup.rs`, `git.rs`, `release.rs`, `startup.rs`): Git fast-forward updater + GitHub Releases standalone binary updater, WAL-safe SQLite backups, ELF/PE/Mach-O magic-byte validation, atomic binary swap & `.old` cleanup |
-| `src/server/` | Modular Axum router (`mod.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`) |
-| `static/` | Embedded web UI (`index.html`, `styles.css`, `app.js`, `js/{state,utils,library,library-modals,sidebar,seasons,player,player-tracks,player-controls,intro,intro-visual,updater}.js` — `intro-visual.js` is lazy-loaded only when client visual scan is needed) |
+| `src/server/` | Modular Axum router (`mod.rs`, `auth.rs`, `uploads.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`) |
+| `static/` | Embedded web UI (`index.html`, `styles.css`, `app.js`, `js/{state,utils,auth,upload,library,library-modals,sidebar,seasons,player,player-tracks,player-controls,intro,intro-visual,updater}.js` — `intro-visual.js` is lazy-loaded only when client visual scan is needed) |
 
 ---
 
@@ -115,11 +116,25 @@ This document is the authoritative reference for future AI agents and contributo
 - **Offline-Safe Fallback**: Network failures, unreachable hosts, and invalid/truncated responses fail cleanly without blocking startup or leaving partial files behind; direct playback, embedded chapters, and browser visual intro/outro detection continue to work seamlessly.
 - **UI Wait Coordination**: Download status and progress are reported via `GET /api/health` (`ffmpeg_status`, `ffmpeg_available`, `ffprobe_available`), allowing the web UI to coordinate and wait for an active `ffmpeg` download during intro detection before falling back to browser visual fingerprinting.
 
+### L. Dedicated Multi-User Web Server (`notflix-server`) & Browser Uploads
+- **Separate Server Executable (`src/bin/notflix-server.rs`)**: Leaves the normal local single-user `notflix` binary completely unchanged while exposing a headless multi-user web server sharing the same core library and embedded `static/` UI (exact UI parity once signed in).
+- **Cookie-Based Authentication & Passcode Registration (`src/server/auth.rs`, `src/storage/users.rs`)**:
+  - Argon2id password & invite-passcode hashing, SHA-256-hashed 30-day `HttpOnly; SameSite=Lax` session cookies (`Secure` automatically behind HTTPS/`--trust-proxy`), and sliding-window IP rate limiting on login/register.
+  - First-run web setup screen creates the initial `admin` account and shared server invite passcode; friends with the invite passcode can self-register their own username & password, and admins can rotate/disable the passcode and manage users/quotas via Web UI or CLI subcommands (`notflix-server user ...`, `notflix-server passcode ...`).
+- **Per-User Watch State & Shared/Private Visibility**:
+  - Watch progress, `current_episode_id`, `last_watched_at`, watched flags, Continue Watching, and watch-history export/import are persisted independently per user (`user_show_state`, `user_episode_state`).
+  - Shows and Movies (`media_type: "tv" | "movie"`) carry `owner_user_id` and `visibility` (`"shared"` by default, toggleable to `"private"`). Only the owner or an `admin` can rename, toggle visibility, rescan, reorder, detect/edit intros, append episodes, or delete an item.
+  - Movies open directly in the cinema player without episode-only controls (sidebar, Prev/Next, Up Next, Intro Scan).
+- **Resumable Chunked TV & Movie Uploads (`src/server/uploads.rs`, `static/js/upload.js`)**:
+  - Every authorized user can upload Movies, Episodes, Subtitles (`.srt`/`.vtt`), Posters (`.jpg`/`.png`/`.webp`), or entire TV Show folders (`webkitdirectory`) from their browser via 4 MiB chunked streaming straight to `<media-root>/.uploads/*.part` (constant memory, retry with backoff, progress/speed/ETA/cancel).
+  - Enforces path & extension sanitization, per-user upload quotas (`413`), and a minimum free disk-space floor (`507` via `fs4::available_space`). Deleting a managed upload also removes its folder inside `<media-root>/{tv|movies}/`.
+  - Admin `/api/fs/browse` and `POST /api/shows` are jailed strictly inside `--media-root`.
+
 ---
 
 ## 3. CLI Flags & Environment Variables
 
-### CLI Flags (`notflix --help`)
+### Local CLI Flags (`notflix --help`)
 - `--host <HOST>` (default `127.0.0.1`)
 - `--port <PORT>` (default `8080`)
 - `--db <PATH>` (default `~/.notflix/notflix.db` or platform data path)
@@ -131,8 +146,23 @@ This document is the authoritative reference for future AI agents and contributo
 - `--check-update` (check remote update status, print result, and exit)
 - `--update-timeout <SEC>` (network timeout in seconds, default `5.0`)
 
+### Server CLI Flags & Subcommands (`notflix-server --help`)
+- `--host <HOST>` (default `127.0.0.1`)
+- `--port <PORT>` (default `8080`)
+- `--db <PATH>` (default `notflix-server.db` alongside default local DB, or `NOTFLIX_SERVER_DB_PATH`)
+- `--media-root <DIR>` (default `<db_dir>/media`, jails uploads and admin filesystem browsing)
+- `--signup-passcode <CODE>` (or `NOTFLIX_SIGNUP_PASSCODE`, sets/enables the shared server invite passcode)
+- `--min-free-gb <N>` (default `2.0`, minimum free disk space floor before refusing uploads)
+- `--default-quota-gb <N>` (optional default per-user upload quota in GiB)
+- `--trust-proxy` (honor `X-Forwarded-Proto` / `X-Forwarded-For` behind Tailscale Serve / reverse proxies)
+- `--static-dir <DIR>`, `--quiet`, `--no-ffmpeg-download`
+- Admin subcommands: `user add <username> [--password <pw>] [--admin] [--quota-gb <N>]`, `user list`, `user passwd <username> [--password <pw>]`, `user delete <username>`, `passcode set <passcode>`, `passcode disable`
+
 ### Environment Variables
-- `NOTFLIX_NO_OPEN=1` — suppress auto-opening browser
+- `NOTFLIX_NO_OPEN=1` — suppress auto-opening browser (`notflix`)
+- `NOTFLIX_DB_PATH=<PATH>` — override local `notflix` SQLite DB path
+- `NOTFLIX_SERVER_DB_PATH=<PATH>` — override `notflix-server` SQLite DB path
+- `NOTFLIX_SIGNUP_PASSCODE=<CODE>` — initial/override shared invite passcode for `notflix-server`
 - `NOTFLIX_AUTO_UPDATE=0|false|no|off` or `NOTFLIX_SKIP_AUTO_UPDATE=1` — disable startup auto-update
 - `NOTFLIX_UPDATE_MODE=auto|git|release` — force Git or GitHub Releases update mode
 - `NOTFLIX_RELEASE_REPO=owner/repo` — override GitHub Releases repository (default `eFellow404/Notflix`)
@@ -147,12 +177,16 @@ This document is the authoritative reference for future AI agents and contributo
 
 ## 4. Complete REST API Route Map
 
-- `GET /api/health` — `{ status, version, build_sha, commit, ffmpeg_available, ffprobe_available, ffmpeg_status, ffmpeg_progress }` (includes live managed `ffmpeg`/`ffprobe` download state and progress)
+- `GET /api/health` — `{ status, version, build_sha, commit, auth_enabled, ffmpeg_available, ffprobe_available, ffmpeg_status, ffmpeg_progress }`
+- `GET /api/auth/status` | `POST /api/auth/setup` | `POST /api/auth/register` | `POST /api/auth/login` | `POST /api/auth/logout` | `POST /api/auth/password`
+- `GET /api/admin/users` | `POST /api/admin/users` | `PATCH /api/admin/users/{id}` | `DELETE /api/admin/users/{id}`
+- `GET /api/admin/settings` | `PUT /api/admin/settings`
+- `POST /api/uploads/init` | `PUT /api/uploads/{id}/chunk?offset=<bytes>` | `POST /api/uploads/{id}/complete` | `POST /api/uploads/finalize` | `DELETE /api/uploads/{id}`
 - `GET /api/update/status` | `POST /api/update/check` | `POST /api/update/apply`
 - `GET /api/fs/browse?path=...`
 - `GET /api/library/export` | `POST /api/library/import`
 - `GET /api/shows` | `POST /api/shows`
-- `GET /api/shows/{id}` | `PATCH/POST /api/shows/{id}` | `DELETE /api/shows/{id}`
+- `GET /api/shows/{id}` | `PATCH/POST /api/shows/{id}` (name, visibility, media_type) | `DELETE /api/shows/{id}`
 - `GET /api/shows/{id}/poster`
 - `POST /api/shows/{id}/rescan`
 - `POST /api/shows/{id}/next` | `POST /api/shows/{id}/prev` | `POST /api/shows/{id}/select`
@@ -181,14 +215,14 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Release build (embeds static/ via rust-embed)
-cargo build --release
+# Release build for both binaries (embeds static/ via rust-embed)
+cargo build --release --bins
 cp ./target/release/notflix ./notflix
 ```
 
 ### Important Invariants for Future Agents
-1. **Static Embedding**: Always rebuild `--release` (and update `./notflix` if tracking the precompiled Linux binary) after editing any file in `static/`.
+1. **Static Embedding**: Always rebuild `--release --bins` (and update `./notflix` if tracking the precompiled Linux binary) after editing any file in `static/`.
 2. **Schema Backwards Compatibility**: Never drop/recreate SQLite tables destructively; always add new columns via `MIGRATIONS` (`ALTER TABLE`) in `src/storage/schema.rs` with sensible defaults.
 3. **Subprocess Timeout Safety**: `run_command_with_timeout` in `src/util.rs` intentionally returns without joining pipe reader threads on timeout so grandchild processes cannot hang cleanup.
-4. **CI & Auto-Releases**: `.github/workflows/ci.yml` runs fmt, Clippy, tests, and release builds on Linux/macOS/Windows. `.github/workflows/release.yml` automatically creates a new GitHub Release with prebuilt binaries for all 4 targets on every push to `main` and on `v*` tags.
+4. **CI & Auto-Releases**: `.github/workflows/ci.yml` runs fmt, Clippy, tests, and release builds on Linux/macOS/Windows. `.github/workflows/release.yml` automatically creates a new GitHub Release with prebuilt `notflix` and `notflix-server` binaries (including `notflix-server-linux-aarch64` for Raspberry Pi) on every push to `main` and on `v*` tags.
 5. **Keep This File Current**: Whenever you add, change, or remove a feature, route, CLI flag, or env var, update `AGENTS.md` alongside your code changes.

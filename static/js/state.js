@@ -5,9 +5,16 @@ export const state = {
   shows: [],
   libraryQuery: "",
   librarySort: "recent",
+  libraryMediaFilter: "all",
   activeShow: null,
   linkedList: null,
   currentEpisode: null,
+
+  // Server auth & user state (when auth_enabled === true)
+  authEnabled: false,
+  needsSetup: false,
+  signupEnabled: false,
+  currentUser: null,
 
   // Season-based episode browser state
   episodeGroups: [],

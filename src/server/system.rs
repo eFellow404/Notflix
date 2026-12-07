@@ -7,7 +7,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde_json::{json, Map, Value};
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::error::Result;
 use crate::updater::{
@@ -16,21 +17,17 @@ use crate::updater::{
 };
 use crate::{BUILD_SHA, VERSION};
 
-use super::{json_no_store, parse_json_object, run_blocking, AppState};
+use super::auth::AdminScope;
+use super::{json_no_store, lock_unpoisoned, parse_json, run_blocking, AppState};
 
-fn extract_timeout(body: &Map<String, Value>) -> f64 {
-    let raw = body
-        .get("timeout_sec")
-        .and_then(Value::as_f64)
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_FETCH_TIMEOUT_SEC);
-    raw.clamp(1.0, 30.0)
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UpdateOpReq {
+    timeout_sec: Option<f64>,
 }
 
 fn cache_and_respond(state: &AppState, res: UpdateResult) -> Response {
-    if let Ok(mut last) = state.last_update_result.lock() {
-        *last = Some(res.clone());
-    }
+    *lock_unpoisoned(&state.last_update_result) = Some(res.clone());
     json_no_store(
         StatusCode::OK,
         serde_json::to_value(res).unwrap_or_default(),
@@ -41,8 +38,12 @@ async fn run_update_op<F>(state: &AppState, body: &Bytes, op: F) -> Result<Respo
 where
     F: FnOnce(&Path, bool, f64) -> UpdateResult + Send + 'static,
 {
-    let map = parse_json_object(body)?;
-    let timeout_sec = extract_timeout(&map);
+    let req: UpdateOpReq = parse_json(body)?;
+    let timeout_sec = req
+        .timeout_sec
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_FETCH_TIMEOUT_SEC)
+        .clamp(1.0, 30.0);
     let _guard = state.update_lock.lock().await;
     let repo_dir = state.current_repo_dir();
     let allow_fallback = state.allow_release_fallback();
@@ -68,6 +69,7 @@ pub(super) async fn handle_health(State(state): State<AppState>) -> Response {
             "version": VERSION,
             "build_sha": BUILD_SHA,
             "commit": commit,
+            "auth_enabled": state.server_config.auth_enabled,
             "ffmpeg_available": ff.ffmpeg_available,
             "ffprobe_available": ff.ffprobe_available,
             "ffmpeg_status": ff.status,
@@ -76,8 +78,11 @@ pub(super) async fn handle_health(State(state): State<AppState>) -> Response {
     )
 }
 
-pub(super) async fn handle_update_status(State(state): State<AppState>) -> Response {
-    let cached = state.last_update_result.lock().ok().and_then(|g| g.clone());
+pub(super) async fn handle_update_status(
+    State(state): State<AppState>,
+    _admin: AdminScope,
+) -> Result<Response> {
+    let cached = lock_unpoisoned(&state.last_update_result).clone();
     let payload = match cached {
         Some(r) => serde_json::to_value(r).unwrap_or_default(),
         None => {
@@ -91,11 +96,12 @@ pub(super) async fn handle_update_status(State(state): State<AppState>) -> Respo
             .unwrap_or_default()
         }
     };
-    json_no_store(StatusCode::OK, payload)
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_update_check(
     State(state): State<AppState>,
+    _admin: AdminScope,
     body: Bytes,
 ) -> Result<Response> {
     run_update_op(&state, &body, check_for_updates_with_fallback).await
@@ -103,6 +109,7 @@ pub(super) async fn handle_update_check(
 
 pub(super) async fn handle_update_apply(
     State(state): State<AppState>,
+    _admin: AdminScope,
     body: Bytes,
 ) -> Result<Response> {
     let db_path = state.store.db_path().to_path_buf();

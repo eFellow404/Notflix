@@ -19,6 +19,7 @@ A lightweight, single-binary local TV show player written in **Rust**, built for
 - **Auto-Open Browser on Launch**: Automatically opens Notflix in your default browser on startup (disable with `--no-open` or `NOTFLIX_NO_OPEN=1`).
 - **Non-Destructive Rescan & Manual Overrides**: Re-check folders anytime to pick up new or removed files without losing saved watch progress, or customize episode playback order.
 - **Automatic Git & GitHub Releases Updates (Offline-Safe)**: Updates seamlessly from either a Git checkout or standalone GitHub Releases binaries (pure-Rust TLS, magic-byte integrity verification, WAL-safe SQLite backup before swap, and automatic `.old` cleanup on Windows).
+- **Dedicated Multi-User Web Server (`notflix-server`)**: Separate headless server binary for hosting Notflix on a Raspberry Pi or home server with username/password login, invite-passcode self-registration, per-user watch progress, shared/private visibility, and resumable browser uploads for TV shows and movies—while keeping the exact same UI once signed in. See **[SERVER.md](SERVER.md)** for the full setup guide.
 
 ## Quickstart
 
@@ -27,19 +28,33 @@ A lightweight, single-binary local TV show player written in **Rust**, built for
 Requires **Rust 1.80+** (`rustup` / `cargo`). No system SQLite or C library installation is required.
 
 ```bash
-cargo run --release
+cargo run --release --bin notflix
 ```
 
-Or build the standalone binary once and run it directly:
+Or build both standalone binaries (`notflix` and `notflix-server`) once and run directly:
 
 ```bash
-cargo build --release
+cargo build --release --bins
 ./target/release/notflix
 ```
 
 Then open **http://127.0.0.1:8080** in your browser.
 
-### Options
+### Multi-User Server Quickstart (`notflix-server`)
+
+Want to host Notflix on a Raspberry Pi or home server so you and friends can sign in from any browser and upload your own TV shows & movies?
+
+```bash
+./target/release/notflix-server \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --media-root /mnt/shows \
+  --trust-proxy
+```
+
+See **[SERVER.md](SERVER.md)** for the complete server guide, including Raspberry Pi setup, `systemd`, HTTPS over Tailscale on university/shared Wi-Fi, user/passcode management, and uploads.
+
+### Local CLI Options (`notflix`)
 
 ```bash
 notflix --host 127.0.0.1 --port 8080 --db ./my_notflix.db
@@ -51,15 +66,15 @@ notflix --check-update                 # Check remote status and exit
 notflix --update-timeout 5             # Network timeout in seconds (default: 5)
 ```
 
-## Cross-Platform Builds (Linux, macOS, Windows)
+## Cross-Platform Builds (Linux, macOS, Windows & Raspberry Pi)
 
-Notflix builds natively on **Linux** (`x86_64`), **macOS** (Apple Silicon `aarch64` & Intel `x86_64`), and **Windows** (`x86_64-pc-windows-msvc`):
+Notflix builds natively on **Linux** (`x86_64` and `aarch64` / Raspberry Pi 64-bit), **macOS** (Apple Silicon `aarch64` & Intel `x86_64`), and **Windows** (`x86_64-pc-windows-msvc`):
 
 ```bash
-cargo build --release
+cargo build --release --bins
 ```
 
-GitHub Actions automatically tests and compiles release binaries for all three operating systems (`.github/workflows/ci.yml` and `.github/workflows/release.yml`), publishing a fresh GitHub Release on every commit pushed to `main` (and on version tags).
+GitHub Actions automatically tests and compiles release binaries for `notflix` and `notflix-server` (including `notflix-server-linux-aarch64` for 64-bit Raspberry Pi) on every push to `main` and on version tags (`.github/workflows/ci.yml` and `.github/workflows/release.yml`).
 
 ## Keyboard Shortcuts (Watch View)
 
@@ -83,7 +98,8 @@ cargo fmt --all -- --check
 
 ## Security Note
 
-Notflix is designed as a **local personal media player** bound to `127.0.0.1` by default and includes a local directory browser without authentication. Avoid exposing it directly to untrusted networks (e.g. `--host 0.0.0.0` on a public network).
+- **`notflix`** is designed as a **local personal media player** bound to `127.0.0.1` by default with no authentication. Never expose `notflix --host 0.0.0.0` directly to an untrusted network.
+- **`notflix-server`** is designed for multi-user network hosting with Argon2id password hashing, `HttpOnly` session cookies, login rate limiting, and `--media-root` path jailing. Always serve it behind HTTPS (e.g. Tailscale Serve or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
 
 ## License
 

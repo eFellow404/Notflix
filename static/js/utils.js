@@ -47,6 +47,38 @@ export function storageSet(key, val) {
   }
 }
 
+export function setError(target, message = "") {
+  const box = typeof target === "string" ? byId(target) : target;
+  if (!box) return;
+  box.textContent = message || "";
+  box.classList.toggle("hidden", !message);
+}
+
+export function setTogglePair(idA, idB, isA, attr = "aria-pressed") {
+  for (const [id, active] of [
+    [idA, Boolean(isA)],
+    [idB, !isA],
+  ]) {
+    const node = byId(id);
+    if (!node) continue;
+    node.classList.toggle("active", active);
+    if (attr) node.setAttribute(attr, String(active));
+  }
+}
+
+export function clearInputs(ids) {
+  for (const id of ids) {
+    const node = byId(id);
+    if (node) node.value = "";
+  }
+}
+
+export function setHidden(ids, hidden) {
+  for (const id of ids) {
+    byId(id)?.classList.toggle("hidden", Boolean(hidden));
+  }
+}
+
 export async function withButtonBusy(btn, busyLabel, fn) {
   if (!btn || btn.disabled) return;
   const prevText = btn.textContent;
@@ -62,6 +94,17 @@ export async function withButtonBusy(btn, busyLabel, fn) {
       btn.textContent = prevText;
     }
   }
+}
+
+export function runBusyWithError(btn, busyLabel, errTarget, fn) {
+  return withButtonBusy(btn, busyLabel, async () => {
+    setError(errTarget, "");
+    try {
+      return await fn();
+    } catch (err) {
+      setError(errTarget, err?.message || "Request failed.");
+    }
+  });
 }
 
 export async function parseErrorResponse(res, fallback) {
@@ -175,15 +218,6 @@ export function hasValidOutro(ep, duration = 0) {
   return true;
 }
 
-export function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 export function showMonogram(name) {
   const words = String(name || "TV")
     .trim()
@@ -218,15 +252,48 @@ export function showToast(message, variant = "info") {
   }, 3200);
 }
 
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = n;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  const decimals = idx === 0 ? 0 : val >= 100 ? 0 : val >= 10 ? 1 : 2;
+  return `${val.toFixed(decimals)} ${units[idx]}`;
+}
+
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === "function" ? fn : null;
+}
+
+export function notifyUnauthorized(path = "", data = null) {
+  if (unauthorizedHandler) {
+    unauthorizedHandler(path, data);
+  }
+}
+
 export async function api(path, options = {}) {
+  const { skipAuthRedirect = false, headers: customHeaders, ...fetchOpts } = options;
   const init = {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-    ...options,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(customHeaders || {}) },
+    ...fetchOpts,
   };
   const res = await fetch(path, init);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
+    unauthorizedHandler(path, data);
+  }
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }

@@ -4,6 +4,8 @@ mod episodes;
 mod history;
 mod schema;
 mod shows;
+mod uploads;
+mod users;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,8 +17,10 @@ use crate::error::{NotflixError, Result};
 use crate::util::resolve_path;
 
 pub use history::{ExportEpisode, ExportShow, ImportSummary, WatchHistoryExport};
-pub use schema::{default_db_path, WATCHED_THRESHOLD};
+pub use schema::{default_db_path, default_server_db_path, WATCHED_THRESHOLD};
 pub use shows::{RescanDiff, ShowRecord, ShowSummary};
+pub use uploads::UploadSessionRecord;
+pub use users::{validate_password, validate_username, UserRecord, UserRole, UserScope};
 
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 

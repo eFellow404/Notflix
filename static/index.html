@@ -18,6 +18,7 @@
     <div class="topbar-right">
       <button id="navLibraryBtn" class="btn btn-ghost hidden" type="button">← Library</button>
       <button id="updateBtn" class="btn btn-ghost btn-sm" type="button" title="Check for updates">↻ Updates</button>
+      <button id="accountBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Account &amp; settings"></button>
       <button id="openAddModalBtn" class="btn btn-primary" type="button">+ Add TV Folder</button>
     </div>
   </header>
@@ -36,11 +37,16 @@
 
       <div id="libraryHeader" class="section-header hidden">
         <div>
-          <h1>Your TV Shows</h1>
-          <p class="muted">Automatically organized by season &amp; episode with resume playback.</p>
+          <h1 id="libraryHeading">Your TV Shows</h1>
+          <p id="librarySubtitle" class="muted">Automatically organized by season &amp; episode with resume playback.</p>
         </div>
         <div class="library-header-right">
           <div id="libraryToolbar" class="library-toolbar hidden">
+            <div id="libraryMediaFilterBar" class="media-filter-bar hidden" role="group" aria-label="Filter by media type">
+              <button class="filter-pill active" type="button" data-media-filter="all" aria-pressed="true">All</button>
+              <button class="filter-pill" type="button" data-media-filter="tv" aria-pressed="false">TV Shows</button>
+              <button class="filter-pill" type="button" data-media-filter="movie" aria-pressed="false">Movies</button>
+            </div>
             <div class="search-input-wrap">
               <input id="librarySearchInput" type="search" placeholder="Filter shows…" aria-label="Filter shows" />
             </div>
@@ -67,8 +73,8 @@
 
       <div id="emptyLibrary" class="empty-state hidden">
         <div class="empty-icon" aria-hidden="true">📺</div>
-        <h2>No TV folders added yet</h2>
-        <p>
+        <h2 id="emptyLibraryTitle">No TV folders added yet</h2>
+        <p id="emptyLibraryDesc">
           Point Notflix at any folder containing your DVD-ripped episodes. It automatically
           organizes seasons and discs, detects show intros, and remembers exactly where you left off.
         </p>
@@ -376,7 +382,7 @@
     </div>
   </div>
 
-  <!-- RENAME SHOW MODAL -->
+  <!-- RENAME / EDIT SHOW MODAL -->
   <div id="renameModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="renameModalTitle">
     <div class="modal modal-sm">
       <div class="modal-header">
@@ -388,6 +394,13 @@
           <span>Display Name</span>
           <input id="renameShowInput" type="text" placeholder="Enter show name" />
         </label>
+        <div id="renameVisibilityField" class="field hidden">
+          <span>Visibility</span>
+          <div class="segmented-control" role="group" aria-label="Media visibility">
+            <button id="renameVisSharedBtn" class="seg-btn active" type="button" aria-pressed="true">Shared with everyone</button>
+            <button id="renameVisPrivateBtn" class="seg-btn" type="button" aria-pressed="false">🔒 Private (only me)</button>
+          </div>
+        </div>
         <div id="renameModalError" class="form-error hidden"></div>
       </div>
       <div class="modal-footer">
@@ -406,12 +419,305 @@
       </div>
       <div class="modal-body">
         <p id="confirmModalMessage" class="confirm-message"></p>
-        <p class="muted small m-0">Your video files on disk will not be modified or deleted.</p>
+        <p id="confirmModalSubtext" class="muted small m-0">Your video files on disk will not be modified or deleted.</p>
       </div>
       <div class="modal-footer">
         <button id="cancelConfirmModalBtn" class="btn btn-ghost" type="button">Cancel</button>
         <button id="confirmDeleteShowBtn" class="btn btn-danger" type="button">Remove from Library</button>
       </div>
+    </div>
+  </div>
+
+  <!-- UPLOAD MEDIA MODAL (SERVER MODE) -->
+  <div id="uploadModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="uploadModalTitle">Add Media</h2>
+        <button id="closeUploadModalBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="uploadSourceTabs" class="modal-tabs hidden" role="tablist" aria-label="Media source">
+          <button class="modal-tab active" type="button" role="tab" aria-selected="true">Upload Files</button>
+          <button id="uploadTabServerFolder" class="modal-tab" type="button" role="tab" aria-selected="false">Server Folder</button>
+        </div>
+
+        <div id="uploadFormControls" class="upload-form-controls">
+          <div class="upload-row-grid">
+            <div class="field">
+              <span>Media Type</span>
+              <div class="segmented-control" role="group" aria-label="Media type">
+                <button id="uploadTypeTvBtn" class="seg-btn active" type="button" aria-pressed="true">TV Show</button>
+                <button id="uploadTypeMovieBtn" class="seg-btn" type="button" aria-pressed="false">Movie</button>
+              </div>
+            </div>
+
+            <div id="uploadTvDestRow" class="field">
+              <span>Destination</span>
+              <div class="segmented-control" role="group" aria-label="TV show destination">
+                <button id="uploadDestNewBtn" class="seg-btn active" type="button" aria-pressed="true">New Show</button>
+                <button id="uploadDestExistingBtn" class="seg-btn" type="button" aria-pressed="false">Existing Show</button>
+              </div>
+            </div>
+          </div>
+
+          <label id="uploadTitleField" class="field">
+            <span id="uploadTitleLabel">Show Title</span>
+            <input id="uploadTitleInput" type="text" placeholder="Auto-filled from folder or enter show name" />
+          </label>
+
+          <label id="uploadExistingShowField" class="field hidden">
+            <span>Add Episodes to Show</span>
+            <select id="uploadExistingShowSelect" class="select-control upload-select"></select>
+          </label>
+
+          <div id="uploadVisibilityField" class="field">
+            <span>Visibility</span>
+            <div class="segmented-control" role="group" aria-label="Visibility">
+              <button id="uploadVisSharedBtn" class="seg-btn active" type="button" aria-pressed="true">Shared with everyone</button>
+              <button id="uploadVisPrivateBtn" class="seg-btn" type="button" aria-pressed="false">🔒 Private (only me)</button>
+            </div>
+          </div>
+
+          <div id="uploadDropzone" class="upload-dropzone">
+            <div class="upload-dropzone-icon" aria-hidden="true">⬆</div>
+            <div class="upload-dropzone-title">Drag &amp; drop videos, subtitles, or a folder here</div>
+            <p class="muted small m-0">Supports .mkv, .mp4, .m4v, .avi, .mov, .webm, .vob, .srt, .vtt, and posters</p>
+            <div class="upload-dropzone-actions">
+              <button id="uploadChooseFilesBtn" class="btn btn-secondary btn-sm" type="button">Choose Files</button>
+              <button id="uploadChooseFolderBtn" class="btn btn-secondary btn-sm" type="button">Choose Folder</button>
+            </div>
+            <input id="uploadFilesInput" type="file" multiple class="hidden" accept=".mkv,.mp4,.m4v,.avi,.mov,.wmv,.flv,.webm,.ts,.m2ts,.mts,.mpg,.mpeg,.vob,.ogv,.3gp,.srt,.vtt,.jpg,.jpeg,.png,.webp" />
+            <input id="uploadFolderInput" type="file" webkitdirectory multiple class="hidden" />
+          </div>
+
+          <div id="uploadSelectionBox" class="upload-selection-box hidden">
+            <div class="upload-selection-header">
+              <span id="uploadSelectionSummary" class="small"></span>
+              <button id="uploadClearFilesBtn" class="btn-link" type="button">Clear</button>
+            </div>
+            <div id="uploadQuotaWarning" class="form-warn hidden"></div>
+            <div id="uploadFileList" class="upload-file-list"></div>
+          </div>
+        </div>
+
+        <div id="uploadProgressBox" class="upload-progress-box hidden">
+          <div class="upload-progress-top">
+            <span id="uploadCurrentFileLabel" class="upload-progress-file">Preparing upload…</span>
+            <span id="uploadPercentLabel" class="upload-progress-pct">0%</span>
+          </div>
+          <div class="progress-track upload-progress-track">
+            <div id="uploadProgressFill" class="progress-fill"></div>
+          </div>
+          <div class="upload-progress-bottom small muted">
+            <span id="uploadBytesLabel">0 B / 0 B</span>
+            <span id="uploadSpeedEtaLabel">Starting…</span>
+          </div>
+        </div>
+
+        <div id="uploadModalError" class="form-error hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelUploadModalBtn" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="cancelUploadActiveBtn" class="btn btn-danger hidden" type="button">Cancel Upload</button>
+        <button id="startUploadBtn" class="btn btn-primary" type="button" disabled>Upload</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ACCOUNT & ADMIN MODAL (SERVER MODE) -->
+  <div id="accountModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="accountModalTitle">Account</h2>
+        <button id="closeAccountModalBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="accountTabs" class="modal-tabs hidden" role="tablist" aria-label="Account sections">
+          <button id="accountTabProfile" class="modal-tab active" type="button" role="tab" aria-selected="true">Account</button>
+          <button id="accountTabAdmin" class="modal-tab" type="button" role="tab" aria-selected="false">Admin</button>
+        </div>
+
+        <!-- PROFILE PANE -->
+        <div id="accountProfilePane" class="account-pane">
+          <div class="account-summary-card">
+            <div class="account-summary-top">
+              <strong id="accountUsername" class="account-username"></strong>
+              <span id="accountRoleBadge" class="pill"></span>
+            </div>
+            <div id="accountStorageText" class="muted small"></div>
+            <div id="accountStorageBarWrap" class="progress-track hidden">
+              <div id="accountStorageFill" class="progress-fill"></div>
+            </div>
+          </div>
+
+          <form id="changePasswordForm" class="account-section-card">
+            <h3>Change Password</h3>
+            <label class="field">
+              <span>Current Password</span>
+              <input id="curPasswordInput" type="password" autocomplete="current-password" required />
+            </label>
+            <div class="account-grid-2">
+              <label class="field">
+                <span>New Password</span>
+                <input id="newPasswordInput" type="password" autocomplete="new-password" minlength="6" required />
+              </label>
+              <label class="field">
+                <span>Confirm New Password</span>
+                <input id="confirmNewPasswordInput" type="password" autocomplete="new-password" minlength="6" required />
+              </label>
+            </div>
+            <div id="changePasswordError" class="form-error hidden"></div>
+            <div class="account-form-actions">
+              <button id="changePasswordBtn" class="btn btn-secondary btn-sm" type="submit">Update Password</button>
+            </div>
+          </form>
+
+          <div class="account-signout-row">
+            <button id="signOutBtn" class="btn btn-danger btn-sm" type="button">Sign Out</button>
+          </div>
+        </div>
+
+        <!-- ADMIN PANE -->
+        <div id="accountAdminPane" class="account-pane hidden">
+          <div class="account-section-card">
+            <div class="admin-section-header">
+              <h3>Registration &amp; Storage</h3>
+              <span id="adminPasscodeStatus" class="pill"></span>
+            </div>
+            <div id="adminDiskInfo" class="muted small"></div>
+
+            <label class="checkbox-field">
+              <input id="adminSignupEnabledToggle" type="checkbox" />
+              <span>Allow new users to create accounts with invite passcode</span>
+            </label>
+
+            <div class="account-grid-2">
+              <label class="field">
+                <span>Invite Passcode</span>
+                <input id="adminPasscodeInput" type="text" autocomplete="off" placeholder="Leave blank to keep current" />
+              </label>
+              <label class="field">
+                <span>Default User Quota (GB, 0 = ∞)</span>
+                <input id="adminDefaultQuotaInput" type="number" min="0" step="0.5" placeholder="0" />
+              </label>
+            </div>
+
+            <div id="adminSettingsError" class="form-error hidden"></div>
+            <div class="account-form-actions">
+              <button id="adminSaveSettingsBtn" class="btn btn-primary btn-sm" type="button">Save Settings</button>
+            </div>
+          </div>
+
+          <div class="account-section-card">
+            <h3>Users</h3>
+            <div id="adminUsersError" class="form-error hidden"></div>
+            <div id="adminUsersList" class="admin-users-list"></div>
+
+            <form id="adminAddUserForm" class="admin-add-user-form">
+              <div class="admin-add-user-title small muted">Create New User</div>
+              <div class="account-grid-2">
+                <label class="field">
+                  <span>Username</span>
+                  <input id="adminNewUsername" type="text" autocomplete="off" required />
+                </label>
+                <label class="field">
+                  <span>Password</span>
+                  <input id="adminNewPassword" type="password" autocomplete="new-password" minlength="6" required />
+                </label>
+              </div>
+              <div class="account-grid-2">
+                <label class="field">
+                  <span>Role</span>
+                  <select id="adminNewRole" class="select-control upload-select">
+                    <option value="user">Member</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Quota (GB, 0 = ∞)</span>
+                  <input id="adminNewQuota" type="number" min="0" step="0.5" placeholder="0" />
+                </label>
+              </div>
+              <div class="account-form-actions">
+                <button id="adminAddUserBtn" class="btn btn-secondary btn-sm" type="submit">+ Create User</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AUTH GATE OVERLAY (SERVER MODE ONLY WHEN UNAUTHENTICATED) -->
+  <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Authentication">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark">N</span>
+        <span class="brand-text">NOTFLIX</span>
+      </div>
+      <p id="authSubtitle" class="auth-subtitle muted">Sign in to access your media library.</p>
+
+      <div id="authTabs" class="modal-tabs hidden" role="tablist" aria-label="Authentication mode">
+        <button id="authTabLogin" class="modal-tab active" type="button" role="tab" aria-selected="true">Sign In</button>
+        <button id="authTabRegister" class="modal-tab" type="button" role="tab" aria-selected="false">Create Account</button>
+      </div>
+
+      <div id="authError" class="form-error hidden"></div>
+
+      <!-- FIRST-RUN ADMIN SETUP -->
+      <form id="authSetupForm" class="auth-form hidden">
+        <label class="field">
+          <span>Admin Username</span>
+          <input id="setupUsernameInput" type="text" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="setupPasswordInput" type="password" autocomplete="new-password" minlength="6" required />
+        </label>
+        <label class="field">
+          <span>Confirm Password</span>
+          <input id="setupConfirmInput" type="password" autocomplete="new-password" minlength="6" required />
+        </label>
+        <label class="field">
+          <span>Server Invite Passcode</span>
+          <input id="setupPasscodeInput" type="text" autocomplete="off" placeholder="Shared code friends use to register" />
+        </label>
+        <button id="setupSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Admin Account</button>
+      </form>
+
+      <!-- SIGN IN -->
+      <form id="authLoginForm" class="auth-form">
+        <label class="field">
+          <span>Username</span>
+          <input id="loginUsernameInput" type="text" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="loginPasswordInput" type="password" autocomplete="current-password" required />
+        </label>
+        <button id="loginSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Sign In</button>
+      </form>
+
+      <!-- CREATE ACCOUNT -->
+      <form id="authRegisterForm" class="auth-form hidden">
+        <label class="field">
+          <span>Username</span>
+          <input id="registerUsernameInput" type="text" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="registerPasswordInput" type="password" autocomplete="new-password" minlength="6" required />
+        </label>
+        <label class="field">
+          <span>Confirm Password</span>
+          <input id="registerConfirmInput" type="password" autocomplete="new-password" minlength="6" required />
+        </label>
+        <label class="field">
+          <span>Server Invite Passcode</span>
+          <input id="registerPasscodeInput" type="text" autocomplete="off" placeholder="Ask your server admin" required />
+        </label>
+        <button id="registerSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Account</button>
+      </form>
     </div>
   </div>
 

@@ -8,7 +8,8 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde_json::{json, Map, Value};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::error::{NotflixError, Result};
 use crate::intro_detector::{
@@ -18,14 +19,34 @@ use crate::intro_detector::{
 };
 use crate::linked_list::EpisodeLinkedList;
 
-use super::{
-    json_no_store, optional_bool_or, optional_f64_or, parse_json_object, run_blocking,
-    value_as_trimmed_string, AppState,
-};
+use super::auth::AuthScope;
+use super::{deserialize_opt_lenient_string, json_no_store, parse_json, AppState};
 
 const MIN_TEMPLATE_STEP_SEC: f64 = 0.25;
 
 type EpisodeSpec = (String, PathBuf, f64);
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DetectIntrosReq {
+    force: Option<bool>,
+    mark_scanned: Option<bool>,
+    intro_template: Option<Value>,
+    fingerprints: Option<Vec<Value>>,
+    tail_fingerprints: Option<Vec<Value>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ClientFingerprintDto {
+    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
+    episode_id: Option<String>,
+    vectors: Vec<Vec<f64>>,
+    step_sec: Option<f64>,
+    duration_sec: Option<f64>,
+    offset_sec: Option<f64>,
+    flat_flags: Option<Vec<bool>>,
+}
 
 struct IntroDetectionPass {
     detected: HashMap<String, IntroSpan>,
@@ -36,65 +57,39 @@ struct IntroDetectionPass {
 }
 
 fn parse_client_fingerprints(
-    raw_fps: &[Value],
+    raw_fps: Vec<Value>,
     valid_ids: &HashSet<&str>,
 ) -> Vec<EpisodeFingerprint> {
-    let mut parsed = Vec::with_capacity(raw_fps.len());
-    for item in raw_fps {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let ep_id = value_as_trimmed_string(obj.get("episode_id"));
-        if !valid_ids.contains(ep_id.as_str()) {
-            continue;
-        }
-        let Some(raw_vecs) = obj
-            .get("vectors")
-            .and_then(Value::as_array)
-            .filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
-        let Some(step_sec) = optional_f64_or(obj.get("step_sec"), 1.5) else {
-            continue;
-        };
-        let Some(duration_sec) = optional_f64_or(obj.get("duration_sec"), 0.0) else {
-            continue;
-        };
-        let Some(offset_sec) =
-            optional_f64_or(obj.get("offset_sec"), 0.0).filter(|v| v.is_finite() && *v >= 0.0)
-        else {
-            continue;
-        };
-
-        let vectors: Vec<Vec<f64>> = raw_vecs
-            .iter()
-            .map(|row| {
-                row.as_array()
-                    .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        let flat_flags: Option<Vec<bool>> = obj
-            .get("flat_flags")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().map(|v| v.as_bool().unwrap_or(false)).collect());
-
-        parsed.push(
-            build_fingerprint(
-                ep_id,
-                step_sec,
-                &vectors,
-                flat_flags.as_deref(),
-                duration_sec,
-                "visual",
-                8.0,
+    raw_fps
+        .into_iter()
+        .filter_map(|item| {
+            let dto: ClientFingerprintDto = serde_json::from_value(item).ok()?;
+            let ep_id = dto
+                .episode_id
+                .filter(|id| valid_ids.contains(id.as_str()))?;
+            if dto.vectors.is_empty() {
+                return None;
+            }
+            let step_sec = dto.step_sec.unwrap_or(1.5);
+            let duration_sec = dto.duration_sec.unwrap_or(0.0);
+            let offset_sec = dto.offset_sec.unwrap_or(0.0);
+            if !offset_sec.is_finite() || offset_sec < 0.0 {
+                return None;
+            }
+            Some(
+                build_fingerprint(
+                    ep_id,
+                    step_sec,
+                    &dto.vectors,
+                    dto.flat_flags.as_deref(),
+                    duration_sec,
+                    "visual",
+                    8.0,
+                )
+                .with_offset(offset_sec),
             )
-            .with_offset(offset_sec),
-        );
-    }
-    parsed
+        })
+        .collect()
 }
 
 fn episode_detection_inputs(ll: &EpisodeLinkedList) -> Vec<EpisodeSpec> {
@@ -110,152 +105,146 @@ fn episode_detection_inputs(ll: &EpisodeLinkedList) -> Vec<EpisodeSpec> {
         .collect()
 }
 
-fn parse_intro_template(map: &Map<String, Value>) -> Result<Option<IntroTemplate>> {
-    match map.get("intro_template") {
-        None | Some(Value::Null) => Ok(None),
-        Some(tmpl_val) => {
-            let tmpl: IntroTemplate = serde_json::from_value(tmpl_val.clone())
-                .map_err(|_| NotflixError::BadRequest("Invalid intro_template".to_string()))?;
-            if tmpl.vectors.is_empty()
-                || tmpl.vectors.len() != tmpl.flat_flags.len()
-                || !tmpl.step_sec.is_finite()
-                || tmpl.step_sec < MIN_TEMPLATE_STEP_SEC
-            {
-                return Err(NotflixError::BadRequest(
-                    "Invalid intro_template".to_string(),
-                ));
-            }
-            Ok(Some(tmpl))
-        }
+fn parse_intro_template(raw: Option<Value>) -> Result<Option<IntroTemplate>> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let tmpl: IntroTemplate = serde_json::from_value(val)
+        .map_err(|_| NotflixError::BadRequest("Invalid intro_template".to_string()))?;
+    if tmpl.vectors.is_empty()
+        || tmpl.vectors.len() != tmpl.flat_flags.len()
+        || !tmpl.step_sec.is_finite()
+        || tmpl.step_sec < MIN_TEMPLATE_STEP_SEC
+    {
+        return Err(NotflixError::BadRequest(
+            "Invalid intro_template".to_string(),
+        ));
     }
-}
-
-fn run_server_intro_pass(ep_specs: &[EpisodeSpec]) -> IntroDetectionPass {
-    let (detected, method, needs_visual) = detect_show_intros_server(ep_specs, true);
-    IntroDetectionPass {
-        detected,
-        method,
-        needs_visual,
-        mark_scanned: !needs_visual,
-        intro_template: None,
-    }
+    Ok(Some(tmpl))
 }
 
 fn run_intro_pass(
-    map: &Map<String, Value>,
+    fingerprints: Option<Vec<Value>>,
+    mark_scanned_opt: Option<bool>,
     ll: &EpisodeLinkedList,
     valid_ids: &HashSet<&str>,
     request_template: Option<IntroTemplate>,
     ep_specs: &mut Option<Vec<EpisodeSpec>>,
-) -> Result<IntroDetectionPass> {
-    match map.get("fingerprints") {
-        None | Some(Value::Null) => {
-            let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
-            Ok(run_server_intro_pass(specs))
-        }
-        Some(raw_fps_val) => {
-            let Some(raw_fps) = raw_fps_val.as_array() else {
-                return Err(NotflixError::BadRequest(
-                    "fingerprints must be a list".to_string(),
-                ));
-            };
-            let parsed_fps = parse_client_fingerprints(raw_fps, valid_ids);
-            let (detected, intro_template) = if let Some(tmpl) = request_template {
-                let detected = match_episodes_against_template(&parsed_fps, &tmpl);
-                (detected, Some(tmpl))
-            } else {
-                let discovered_template = discover_intro_template_default(&parsed_fps);
-                let detected = discovered_template
-                    .as_ref()
-                    .map(|t| match_episodes_against_template(&parsed_fps, t))
-                    .unwrap_or_default();
-                (detected, discovered_template)
-            };
-            let mark_scanned = optional_bool_or(map, "mark_scanned", true);
-            Ok(IntroDetectionPass {
-                detected,
-                method: "visual".to_string(),
-                needs_visual: false,
-                mark_scanned,
-                intro_template,
-            })
-        }
+) -> IntroDetectionPass {
+    let Some(raw_fps) = fingerprints else {
+        let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
+        let (detected, method, needs_visual) = detect_show_intros_server(specs, true);
+        return IntroDetectionPass {
+            detected,
+            method,
+            needs_visual,
+            mark_scanned: !needs_visual,
+            intro_template: None,
+        };
+    };
+
+    let parsed_fps = parse_client_fingerprints(raw_fps, valid_ids);
+    let (detected, intro_template) = if let Some(tmpl) = request_template {
+        let detected = match_episodes_against_template(&parsed_fps, &tmpl);
+        (detected, Some(tmpl))
+    } else {
+        let discovered = discover_intro_template_default(&parsed_fps);
+        let detected = discovered
+            .as_ref()
+            .map(|t| match_episodes_against_template(&parsed_fps, t))
+            .unwrap_or_default();
+        (detected, discovered)
+    };
+
+    IntroDetectionPass {
+        detected,
+        method: "visual".to_string(),
+        needs_visual: false,
+        mark_scanned: mark_scanned_opt.unwrap_or(true),
+        intro_template,
     }
 }
 
 fn run_outro_pass(
-    map: &Map<String, Value>,
+    tail_fingerprints: Option<Vec<Value>>,
     ll: &EpisodeLinkedList,
     valid_ids: &HashSet<&str>,
     ep_specs: &mut Option<Vec<EpisodeSpec>>,
-) -> Result<HashMap<String, IntroSpan>> {
-    match map.get("tail_fingerprints") {
-        None | Some(Value::Null) => {
-            let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
-            Ok(detect_show_outros_server(specs, true))
-        }
-        Some(raw_tails_val) => {
-            let Some(raw_tails) = raw_tails_val.as_array() else {
-                return Err(NotflixError::BadRequest(
-                    "tail_fingerprints must be a list".to_string(),
-                ));
-            };
-            let parsed_tails = parse_client_fingerprints(raw_tails, valid_ids);
-            if parsed_tails.len() >= 2 {
-                Ok(find_shared_outros(&parsed_tails))
-            } else {
-                let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
-                Ok(detect_show_outros_server(specs, true))
-            }
+) -> HashMap<String, IntroSpan> {
+    if let Some(raw_tails) = tail_fingerprints {
+        let parsed_tails = parse_client_fingerprints(raw_tails, valid_ids);
+        if parsed_tails.len() >= 2 {
+            return find_shared_outros(&parsed_tails);
         }
     }
+    let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
+    detect_show_outros_server(specs, true)
 }
 
 pub(super) async fn handle_detect_intros(
     State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response> {
-    let map = parse_json_object(&body)?;
-    let store = state.store.clone();
+    let req: DetectIntrosReq = parse_json(&body)?;
+    let request_template = parse_intro_template(req.intro_template)?;
+    let force = req.force.unwrap_or(false);
     let ffmpeg_manager = Arc::clone(&state.ffmpeg_manager);
 
-    run_blocking(move || {
-        let Some((_, ll)) = store.get_show(&show_id)? else {
-            return Err(NotflixError::NotFound("Show not found".to_string()));
-        };
-        let force = optional_bool_or(&map, "force", false);
-        let valid_ids: HashSet<&str> = ll.iter().map(|n| n.id.as_str()).collect();
-        let request_template = parse_intro_template(&map)?;
-
-        let mut ep_specs = None;
-        let pass = run_intro_pass(&map, &ll, &valid_ids, request_template, &mut ep_specs)?;
-        let outros = run_outro_pass(&map, &ll, &valid_ids, &mut ep_specs)?;
-
-        let detected_count = pass.detected.len();
-        let (mut updated_show, mut updated_ll) = store
-            .save_show_intros(&show_id, &pass.detected, !force, pass.mark_scanned)?
-            .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-
-        let outro_count = outros.len();
-        if !outros.is_empty() {
-            if let Some((show_after, ll_after)) = store.save_show_outros(&show_id, &outros, true)? {
-                updated_show = show_after;
-                updated_ll = ll_after;
+    let payload = state
+        .with_store(move |store| {
+            let (show, ll) = store
+                .get_show_for(&show_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            if !scope.can_manage_show(&show) {
+                return Err(NotflixError::Forbidden(
+                    "You do not have permission to detect intros for this show".to_string(),
+                ));
             }
-        }
 
-        let (ffmpeg_downloading, ffmpeg_progress) =
-            if pass.needs_visual && ffmpeg_manager.is_downloading() {
-                let ff_snap = ffmpeg_manager.snapshot();
-                (true, ff_snap.progress_pct)
-            } else {
-                (false, None)
-            };
+            let valid_ids: HashSet<&str> = ll.iter().map(|n| n.id.as_str()).collect();
+            let mut ep_specs = None;
+            let pass = run_intro_pass(
+                req.fingerprints,
+                req.mark_scanned,
+                &ll,
+                &valid_ids,
+                request_template,
+                &mut ep_specs,
+            );
+            let outros = run_outro_pass(req.tail_fingerprints, &ll, &valid_ids, &mut ep_specs);
 
-        Ok(json_no_store(
-            StatusCode::OK,
-            json!({
+            let detected_count = pass.detected.len();
+            let (mut updated_show, mut updated_ll) = store
+                .save_show_intros(&show_id, &pass.detected, !force, pass.mark_scanned)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
+            let outro_count = outros.len();
+            if !outros.is_empty() {
+                if let Some((show_after, ll_after)) =
+                    store.save_show_outros(&show_id, &outros, true)?
+                {
+                    updated_show = show_after;
+                    updated_ll = ll_after;
+                }
+            }
+
+            if !scope.is_local() {
+                if let Some((scoped_show, scoped_ll)) = store.get_show_for(&show_id, &scope)? {
+                    updated_show = scoped_show;
+                    updated_ll = scoped_ll;
+                }
+            }
+
+            let (ffmpeg_downloading, ffmpeg_progress) =
+                if pass.needs_visual && ffmpeg_manager.is_downloading() {
+                    (true, ffmpeg_manager.snapshot().progress_pct)
+                } else {
+                    (false, None)
+                };
+
+            Ok(json!({
                 "show": updated_show,
                 "linked_list": updated_ll.to_json(),
                 "detected_count": detected_count,
@@ -265,8 +254,9 @@ pub(super) async fn handle_detect_intros(
                 "intro_template": pass.intro_template,
                 "ffmpeg_downloading": ffmpeg_downloading,
                 "ffmpeg_progress": ffmpeg_progress,
-            }),
-        ))
-    })
-    .await?
+            }))
+        })
+        .await?;
+
+    Ok(json_no_store(StatusCode::OK, payload))
 }

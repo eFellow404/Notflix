@@ -6,14 +6,15 @@ use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::linked_list::EpisodeLinkedList;
+use crate::linked_list::{EpisodeLinkedList, EpisodeNode};
 use crate::util::{finite_non_negative, utc_now};
 
 use super::schema::{
-    load_all_episodes_by_show, load_linked_list, row_to_show, SHOWS_ORDERED_SQL,
-    WATCH_HISTORY_EXPORT_VERSION,
+    fetch_shows_for, load_all_episodes_by_show_for, load_linked_list_for,
+    upsert_user_episode_state, WATCH_HISTORY_EXPORT_VERSION,
 };
 use super::shows::ShowRecord;
+use super::users::UserScope;
 use super::NotflixStore;
 
 /// Portable watch-history snapshot for a single episode.
@@ -157,107 +158,169 @@ impl<'a> EpisodeLookup<'a> {
     }
 }
 
+struct ResolvedMarkers<'a> {
+    intro_start: Option<f64>,
+    intro_end: Option<f64>,
+    intro_source: &'a str,
+    outro_start: Option<f64>,
+    outro_source: &'a str,
+}
+
+fn resolve_markers<'a>(
+    exp_ep: &'a ExportEpisode,
+    local_ep: &'a EpisodeNode,
+) -> ResolvedMarkers<'a> {
+    let (intro_start, intro_end, intro_source) = match exp_ep.intro_start_sec {
+        Some(start) => (
+            Some(finite_non_negative(start)),
+            exp_ep.intro_end_sec.map(finite_non_negative),
+            exp_ep.intro_source.as_str(),
+        ),
+        None => (
+            local_ep.intro_start_sec,
+            local_ep.intro_end_sec,
+            local_ep.intro_source.as_str(),
+        ),
+    };
+    let (outro_start, outro_source) = match exp_ep.outro_start_sec {
+        Some(start) => (
+            Some(finite_non_negative(start)),
+            exp_ep.outro_source.as_str(),
+        ),
+        None => (local_ep.outro_start_sec, local_ep.outro_source.as_str()),
+    };
+    ResolvedMarkers {
+        intro_start,
+        intro_end,
+        intro_source,
+        outro_start,
+        outro_source,
+    }
+}
+
 fn import_show_history(
     tx: &Transaction<'_>,
     local_show: &ShowRecord,
     exp_show: &ExportShow,
+    scope: &UserScope,
 ) -> Result<(usize, usize)> {
-    let local_ll = load_linked_list(tx, local_show)?;
+    let local_ll = load_linked_list_for(tx, local_show, scope)?;
     let lookup = EpisodeLookup::from_list(&local_ll);
+    let can_edit_markers = scope.can_manage_show(local_show);
+    let now = utc_now();
 
     let mut updated = 0usize;
     let mut skipped = 0usize;
 
-    {
-        let mut update_ep_stmt = tx.prepare_cached(
-            "UPDATE episodes
-             SET position_sec = ?1,
-                 duration_sec = ?2,
-                 watched = ?3,
-                 intro_start_sec = ?4,
-                 intro_end_sec = ?5,
-                 intro_source = ?6,
-                 outro_start_sec = ?7,
-                 outro_source = ?8
-             WHERE id = ?9 AND show_id = ?10",
-        )?;
+    for exp_ep in &exp_show.episodes {
+        let Some(local_ep) = lookup
+            .find_episode_id(exp_ep)
+            .and_then(|id| local_ll.get(id))
+        else {
+            skipped += 1;
+            continue;
+        };
+        let ep_id = local_ep.id.as_str();
 
-        for exp_ep in &exp_show.episodes {
-            let Some(ep_id) = lookup.find_episode_id(exp_ep) else {
-                skipped += 1;
-                continue;
-            };
-            let Some(local_ep) = local_ll.get(ep_id) else {
-                skipped += 1;
-                continue;
-            };
-
-            let mut pos = finite_non_negative(exp_ep.position_sec);
-            let dur = if exp_ep.duration_sec.is_finite() && exp_ep.duration_sec > 0.0 {
+        let mut pos = finite_non_negative(exp_ep.position_sec);
+        let incoming_dur = exp_ep.duration_sec.is_finite() && exp_ep.duration_sec > 0.0;
+        let dur = match scope {
+            UserScope::Local if incoming_dur => exp_ep.duration_sec,
+            UserScope::User { .. } if incoming_dur && local_ep.duration_sec <= 0.0 => {
                 exp_ep.duration_sec
-            } else {
-                local_ep.duration_sec
-            };
-            if dur > 0.0 && pos > dur {
-                pos = dur;
             }
-
-            let (intro_start, intro_end, intro_source) = if let Some(start) = exp_ep.intro_start_sec
-            {
-                (
-                    Some(finite_non_negative(start)),
-                    exp_ep.intro_end_sec.map(finite_non_negative),
-                    exp_ep.intro_source.as_str(),
-                )
-            } else {
-                (
-                    local_ep.intro_start_sec,
-                    local_ep.intro_end_sec,
-                    local_ep.intro_source.as_str(),
-                )
-            };
-
-            let (outro_start, outro_source) = if let Some(start) = exp_ep.outro_start_sec {
-                (
-                    Some(finite_non_negative(start)),
-                    exp_ep.outro_source.as_str(),
-                )
-            } else {
-                (local_ep.outro_start_sec, local_ep.outro_source.as_str())
-            };
-
-            update_ep_stmt.execute(params![
-                pos,
-                dur,
-                i64::from(exp_ep.watched),
-                intro_start,
-                intro_end,
-                intro_source,
-                outro_start,
-                outro_source,
-                ep_id,
-                &local_show.id,
-            ])?;
-            updated += 1;
+            _ => local_ep.duration_sec,
+        };
+        if dur > 0.0 && pos > dur {
+            pos = dur;
         }
+
+        match scope {
+            UserScope::Local => {
+                let m = resolve_markers(exp_ep, local_ep);
+                tx.prepare_cached(
+                    "UPDATE episodes
+                     SET position_sec = ?1, duration_sec = ?2, watched = ?3,
+                         intro_start_sec = ?4, intro_end_sec = ?5, intro_source = ?6,
+                         outro_start_sec = ?7, outro_source = ?8
+                     WHERE id = ?9 AND show_id = ?10",
+                )?
+                .execute(params![
+                    pos,
+                    dur,
+                    i64::from(exp_ep.watched),
+                    m.intro_start,
+                    m.intro_end,
+                    m.intro_source,
+                    m.outro_start,
+                    m.outro_source,
+                    ep_id,
+                    &local_show.id,
+                ])?;
+            }
+            UserScope::User { id, .. } => {
+                if dur != local_ep.duration_sec {
+                    tx.prepare_cached("UPDATE episodes SET duration_sec = ?1 WHERE id = ?2")?
+                        .execute(params![dur, ep_id])?;
+                }
+                upsert_user_episode_state(tx, id, ep_id, pos, exp_ep.watched, &now)?;
+
+                if can_edit_markers
+                    && (exp_ep.intro_start_sec.is_some() || exp_ep.outro_start_sec.is_some())
+                {
+                    let m = resolve_markers(exp_ep, local_ep);
+                    tx.prepare_cached(
+                        "UPDATE episodes
+                         SET intro_start_sec = ?1, intro_end_sec = ?2, intro_source = ?3,
+                             outro_start_sec = ?4, outro_source = ?5
+                         WHERE id = ?6 AND show_id = ?7",
+                    )?
+                    .execute(params![
+                        m.intro_start,
+                        m.intro_end,
+                        m.intro_source,
+                        m.outro_start,
+                        m.outro_source,
+                        ep_id,
+                        &local_show.id,
+                    ])?;
+                }
+            }
+        }
+        updated += 1;
     }
 
-    if let Some(cur_id) = exp_show
+    let cur_id = exp_show
         .current_episode_relative_path
         .as_deref()
-        .and_then(|cur_rel| lookup.find_current_id(cur_rel))
-    {
-        tx.prepare_cached("UPDATE shows SET current_episode_id = ?1 WHERE id = ?2")?
-            .execute(params![cur_id, &local_show.id])?;
-    }
-
-    if let Some(last_watched) = exp_show
+        .and_then(|cur_rel| lookup.find_current_id(cur_rel));
+    let last_watched = exp_show
         .last_watched_at
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        tx.prepare_cached("UPDATE shows SET last_watched_at = ?1 WHERE id = ?2")?
-            .execute(params![last_watched, &local_show.id])?;
+        .filter(|s| !s.trim().is_empty());
+
+    if cur_id.is_some() || last_watched.is_some() {
+        match scope {
+            UserScope::Local => {
+                tx.prepare_cached(
+                    "UPDATE shows
+                     SET current_episode_id = COALESCE(?1, current_episode_id),
+                         last_watched_at = COALESCE(?2, last_watched_at)
+                     WHERE id = ?3",
+                )?
+                .execute(params![cur_id, last_watched, &local_show.id])?;
+            }
+            UserScope::User { id, .. } => {
+                tx.prepare_cached(
+                    "INSERT INTO user_show_state (user_id, show_id, current_episode_id, last_watched_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(user_id, show_id) DO UPDATE SET
+                         current_episode_id = COALESCE(excluded.current_episode_id, user_show_state.current_episode_id),
+                         last_watched_at = COALESCE(excluded.last_watched_at, user_show_state.last_watched_at)",
+                )?
+                .execute(params![id, &local_show.id, cur_id, last_watched])?;
+            }
+        }
     }
 
     Ok((updated, skipped))
@@ -267,17 +330,19 @@ impl NotflixStore {
     /// Export all shows' watch progress, active episode pointers, and intro/outro markers
     /// as a portable JSON-serializable snapshot.
     pub fn export_watch_history(&self) -> Result<WatchHistoryExport> {
+        self.export_watch_history_for(&UserScope::Local)
+    }
+
+    /// Export watch progress for all shows visible to `scope`, using per-user watch state in
+    /// multi-user mode.
+    pub fn export_watch_history_for(&self, scope: &UserScope) -> Result<WatchHistoryExport> {
         let (shows, mut episodes_by_show) = {
             let conn = self.lock_conn()?;
-            let mut show_stmt = conn.prepare_cached(SHOWS_ORDERED_SQL)?;
-            let shows: Vec<ShowRecord> = show_stmt
-                .query_map([], row_to_show)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
+            let shows = fetch_shows_for(&conn, scope)?;
             let episodes_by_show = if shows.is_empty() {
                 HashMap::new()
             } else {
-                load_all_episodes_by_show(&conn)?
+                load_all_episodes_by_show_for(&conn, scope)?
             };
             (shows, episodes_by_show)
         };
@@ -331,14 +396,23 @@ impl NotflixStore {
     /// Matches shows by normalized `folder_path` first, falling back to case-insensitive `name`
     /// so backups transfer cleanly across operating systems and drive layouts.
     pub fn import_watch_history(&self, export: &WatchHistoryExport) -> Result<ImportSummary> {
+        self.import_watch_history_for(export, &UserScope::Local)
+    }
+
+    /// Import a portable [`WatchHistoryExport`] for `scope`.
+    ///
+    /// In multi-user mode, only imports into shows visible to the user, writes personal watch
+    /// state into `user_show_state`/`user_episode_state`, and only updates shared intro/outro
+    /// markers when the user can manage the matched show (admin or owner).
+    pub fn import_watch_history_for(
+        &self,
+        export: &WatchHistoryExport,
+        scope: &UserScope,
+    ) -> Result<ImportSummary> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
 
-        let local_shows: Vec<ShowRecord> = tx
-            .prepare_cached("SELECT * FROM shows")?
-            .query_map([], row_to_show)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
+        let local_shows = fetch_shows_for(&tx, scope)?;
         let show_lookup = ShowLookup::from_shows(&local_shows);
 
         let mut matched_shows = 0usize;
@@ -354,7 +428,7 @@ impl NotflixStore {
             };
 
             matched_shows += 1;
-            let (updated, skipped) = import_show_history(&tx, &local_shows[idx], exp_show)?;
+            let (updated, skipped) = import_show_history(&tx, &local_shows[idx], exp_show, scope)?;
             updated_episodes += updated;
             skipped_episodes += skipped;
         }

@@ -28,7 +28,7 @@ Both binaries embed the exact same web UI (`rust-embed`) and SQLite engine (`rus
 
 ### Cinema Playback & Hover Previews
 - **Async HTTP 206 Video Streaming**: Powered by `tokio` + `axum` with 256 KiB chunked byte-range streaming, instant scrubbing, and silent disconnect handling.
-- **Seek-Bar Hover Frame Previews**: Hovering over the progress bar displays a live preview frame box (instant on-demand `ffmpeg` frames plus cached `160×90` sprite-sheet storyboards for 60fps scrubbing).
+- **Seek-Bar Hover Frame Previews**: Hovering over the progress bar displays a crisp preview frame box (instant hardware `<video>` `fastSeek` + cached server frames while a `240×135` sprite-sheet storyboard generates in the background for 60fps scrubbing).
 - **Automatic Timeplace Saving**: Persists playback position periodically, on pause/seek/episode switch, and on tab close (`navigator.sendBeacon`), resuming right where you stopped.
 - **Automatic Subtitles (`.srt` & `.vtt`)**: Discovers subtitle tracks alongside video files or inside `Subs/` / `Subtitles/` subfolders, converts `.srt` (UTF-8 & Latin-1) to WebVTT in pure Rust, and provides a fullscreen **CC** toggle (`C`).
 - **On-the-Fly Audio Track Switching & Remuxing**: Uses `ffprobe` to detect browser-incompatible DVD audio (AC3, EAC3, DTS, TrueHD) and streams lossless video + stereo AAC audio via `ffmpeg` (`-c:v copy`) with a one-click **Fix Audio (Remux)** fallback.

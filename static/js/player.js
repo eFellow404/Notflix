@@ -44,8 +44,8 @@ import {
 } from "./player-controls.js";
 import {
   clearHoverPreview,
-  isStoryboardLoaded,
   resetPreviewForEpisode,
+  updatePreviewDuration,
 } from "./player-preview.js";
 
 export { updatePlayerControlsUI };
@@ -425,10 +425,9 @@ function onLoadedMetadata() {
     state.currentEpisode &&
     (!state.currentEpisode.duration_sec || state.currentEpisode.duration_sec <= 0) &&
     Number.isFinite(video.duration) &&
-    video.duration > 0 &&
-    !isStoryboardLoaded(state.currentEpisode.id)
+    video.duration > 0
   ) {
-    resetPreviewForEpisode(state.currentEpisode, video.duration);
+    updatePreviewDuration(state.currentEpisode.id, video.duration);
   }
 
   syncSubtitleTrackModes();

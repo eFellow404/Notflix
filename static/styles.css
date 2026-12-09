@@ -1012,24 +1012,30 @@ html, body {
 
 .seek-hover-tip {
   position: absolute;
-  bottom: 24px;
+  bottom: 26px;
   z-index: 6;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.3rem;
   transform: translateX(-50%);
   pointer-events: none;
 }
 
 .seek-preview-frame {
-  width: 160px;
-  height: 90px;
+  width: clamp(220px, 22vw, 280px);
+  aspect-ratio: 16 / 9;
+  height: auto;
   background: #000;
-  border-radius: 6px;
+  border-radius: 8px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.78);
+}
+
+#playerStage:fullscreen .seek-preview-frame,
+#playerStage:-webkit-full-screen .seek-preview-frame {
+  width: clamp(280px, 22vw, 340px);
 }
 
 .seek-preview-sprite {
@@ -1038,10 +1044,12 @@ html, body {
   background-repeat: no-repeat;
 }
 
+.seek-preview-video,
 .seek-preview-img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  background: #000;
   display: block;
 }
 

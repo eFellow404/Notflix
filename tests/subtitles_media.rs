@@ -360,25 +360,25 @@ fn compute_storyboard_layout_handles_invalid_short_standard_and_long_durations()
     assert_eq!(short.height, STORYBOARD_TILE_HEIGHT);
     assert_eq!(short.interval_sec, 2.0);
     assert_eq!(short.frame_count, 11);
-    assert_eq!(short.cols, 10);
-    assert_eq!(short.rows, 2);
-    assert!(short.frame_count <= 150);
+    assert_eq!(short.cols, 11);
+    assert_eq!(short.rows, 1);
+    assert!(short.frame_count <= 240);
     assert!((short.cols * short.rows) as usize >= short.frame_count);
 
     let standard = compute_storyboard_layout(1320.0).expect("22m duration should yield layout");
-    assert_eq!(standard.interval_sec, 9.0);
-    assert_eq!(standard.frame_count, 147);
-    assert_eq!(standard.cols, 10);
-    assert_eq!(standard.rows, 15);
-    assert!(standard.frame_count <= 150);
+    assert_eq!(standard.interval_sec, 6.0);
+    assert_eq!(standard.frame_count, 221);
+    assert_eq!(standard.cols, 12);
+    assert_eq!(standard.rows, 19);
+    assert!(standard.frame_count <= 240);
     assert!((standard.cols * standard.rows) as usize >= standard.frame_count);
 
     let movie = compute_storyboard_layout(10800.0).expect("3h duration should yield layout");
-    assert_eq!(movie.interval_sec, 73.0);
-    assert_eq!(movie.frame_count, 148);
-    assert_eq!(movie.cols, 10);
-    assert_eq!(movie.rows, 15);
-    assert!(movie.frame_count <= 150);
+    assert_eq!(movie.interval_sec, 46.0);
+    assert_eq!(movie.frame_count, 235);
+    assert_eq!(movie.cols, 12);
+    assert_eq!(movie.rows, 20);
+    assert!(movie.frame_count <= 240);
     assert!((movie.cols * movie.rows) as usize >= movie.frame_count);
 
     let tiny = compute_storyboard_layout(2.0).expect("2s duration should yield layout");
@@ -431,12 +431,20 @@ fn load_cached_storyboard_validates_jpeg_and_metadata() {
     fs::write(&json_path, b"{not valid json").unwrap();
     assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
 
-    // Invalid metadata values (zero frame_count / interval_sec) -> None
+    // Invalid metadata values (zero frame_count / interval_sec or stale tile dimensions) -> None
     let zero_frames_meta = StoryboardMeta {
         frame_count: 0,
-        ..valid_meta
+        ..valid_meta.clone()
     };
     fs::write(&json_path, serde_json::to_vec(&zero_frames_meta).unwrap()).unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    let stale_size_meta = StoryboardMeta {
+        width: 160,
+        height: 90,
+        ..valid_meta
+    };
+    fs::write(&json_path, serde_json::to_vec(&stale_size_meta).unwrap()).unwrap();
     assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
 
     // Missing JSON -> None

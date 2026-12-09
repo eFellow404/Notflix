@@ -37,7 +37,7 @@ let lastSpeedText = "";
 let lastAutoplay = null;
 
 let cachedSeekRect = null;
-let cachedTipHalfW = 84;
+let cachedTipHalfW = 136;
 let tipVisible = false;
 let lastHoverLabel = "";
 let lastHoverLeft = null;

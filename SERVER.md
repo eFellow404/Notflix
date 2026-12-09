@@ -24,7 +24,7 @@ flowchart LR
     Server --> Workers["Bounded FFmpeg Workers (intros / sprites / previews / remux)"]
 ```
 
-- **Resource-safe on Raspberry Pi**: Background `IntroJobManager` (1 show scan at a time), `StoryboardManager` (1 sprite sheet at a time), and on-demand frame previews (max 2 concurrent) are semaphore-bounded so video playback never stalls.
+- **Resource-safe on Raspberry Pi**: Background `IntroJobManager` (1 show scan at a time), `StoryboardManager` (1 sprite sheet at a time), and on-demand frame previews (max 4 concurrent, cached in RAM) are semaphore-bounded so video playback never stalls.
 
 ---
 
@@ -205,7 +205,7 @@ journalctl -u notflix-server -f
 
 ### Automatic Intros, Outros & Hover Previews
 - When a TV show with 2+ episodes is uploaded, added, or rescanned, the server automatically queues a background intro & outro detection scan (chapters → 8 kHz spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) with live progress in the player.
-- Hovering over the video seekbar shows instant frame previews and generates a cached `160×90` sprite-sheet storyboard per episode for smooth scrubbing.
+- Hovering over the video seekbar shows instant frame previews and generates a cached `240×135` sprite-sheet storyboard per episode for smooth scrubbing.
 
 ### Managing Uploads & Account Settings
 - **Rename / Change Visibility:** Click the edit icon on any show or movie you own to rename it or toggle **Shared** / **Private**.

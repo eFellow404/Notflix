@@ -15,12 +15,12 @@ use crate::ffmpeg_bin::{resolve_ffmpeg, resolve_ffprobe};
 use crate::util::run_command_with_timeout;
 
 /// Width of each individual frame tile inside a storyboard sprite sheet, in pixels.
-pub const STORYBOARD_TILE_WIDTH: u32 = 160;
+pub const STORYBOARD_TILE_WIDTH: u32 = 240;
 /// Height of each individual frame tile inside a storyboard sprite sheet, in pixels.
-pub const STORYBOARD_TILE_HEIGHT: u32 = 90;
+pub const STORYBOARD_TILE_HEIGHT: u32 = 135;
 
-const STORYBOARD_COLS: u32 = 10;
-const STORYBOARD_MAX_FRAMES: usize = 150;
+const STORYBOARD_COLS: u32 = 12;
+const STORYBOARD_MAX_FRAMES: usize = 240;
 const PREVIEW_FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 const STORYBOARD_GEN_TIMEOUT: Duration = Duration::from_secs(90);
 const PROBE_DURATION_TIMEOUT: Duration = Duration::from_secs(8);
@@ -73,24 +73,33 @@ pub fn extract_preview_frame_jpeg(video_path: &Path, timestamp_sec: f64) -> Opti
     let ts_str = format!("{timestamp_sec:.2}");
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-v", "error", "-ss", &ts_str, "-i"])
-        .arg(video_path)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=240:-2:flags=fast_bilinear",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "-q:v",
-            "6",
-            "pipe:1",
-        ]);
+    cmd.args([
+        "-v",
+        "error",
+        "-noaccurate_seek",
+        "-ss",
+        &ts_str,
+        "-threads",
+        "1",
+        "-i",
+    ])
+    .arg(video_path)
+    .args([
+        "-an",
+        "-sn",
+        "-dn",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=320:-2:flags=fast_bilinear",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        "6",
+        "pipe:1",
+    ]);
 
     let outcome = run_command_with_timeout(&mut cmd, PREVIEW_FRAME_TIMEOUT, false);
     if outcome.success() && is_jpeg_bytes(&outcome.stdout) {
@@ -147,7 +156,9 @@ fn load_cached_storyboard_for_safe_id(
 
     let raw_json = fs::read_to_string(&json_path).ok()?;
     let meta: StoryboardMeta = serde_json::from_str(&raw_json).ok()?;
-    if meta.frame_count == 0
+    if meta.width != STORYBOARD_TILE_WIDTH
+        || meta.height != STORYBOARD_TILE_HEIGHT
+        || meta.frame_count == 0
         || meta.cols == 0
         || meta.rows == 0
         || !meta.interval_sec.is_finite()
@@ -176,7 +187,7 @@ fn try_generate_storyboard_sprite(
     skip_non_key: bool,
 ) -> bool {
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-v", "error", "-y"]);
+    cmd.args(["-v", "error", "-y", "-threads", "2"]);
     if skip_non_key {
         cmd.args(["-skip_frame", "nokey"]);
     }
@@ -191,7 +202,7 @@ fn try_generate_storyboard_sprite(
             "-frames:v",
             "1",
             "-q:v",
-            "6",
+            "7",
         ])
         .arg(out_jpg);
 

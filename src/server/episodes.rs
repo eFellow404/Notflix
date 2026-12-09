@@ -1,6 +1,6 @@
 //! Episode playback progress, manual intro override, and byte-range streaming endpoints.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -71,6 +71,52 @@ struct StoryboardReadyResp {
     #[serde(flatten)]
     meta: StoryboardMeta,
     image_url: String,
+}
+
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct PreviewCacheInner {
+    entries: HashMap<(String, u32), Vec<u8>>,
+    order: VecDeque<(String, u32)>,
+}
+
+/// Bounded in-memory cache for extracted on-demand hover preview frames.
+pub struct PreviewFrameCache {
+    inner: StdMutex<PreviewCacheInner>,
+}
+
+impl PreviewFrameCache {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: StdMutex::new(PreviewCacheInner::default()),
+        }
+    }
+
+    fn get(&self, episode_id: &str, bucket: u32) -> Option<Vec<u8>> {
+        let guard = lock_unpoisoned(&self.inner);
+        guard
+            .entries
+            .get(&(episode_id.to_string(), bucket))
+            .cloned()
+    }
+
+    fn insert(&self, episode_id: String, bucket: u32, bytes: Vec<u8>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let key = (episode_id, bucket);
+        if let Some(existing) = guard.entries.get_mut(&key) {
+            *existing = bytes;
+            return;
+        }
+        while guard.entries.len() >= PREVIEW_CACHE_MAX_ENTRIES {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            guard.entries.remove(&oldest);
+        }
+        guard.order.push_back(key.clone());
+        guard.entries.insert(key, bytes);
+    }
 }
 
 /// Coordinates background storyboard sprite generation so at most one job runs at a time
@@ -298,19 +344,25 @@ pub(super) async fn handle_episode_preview(
         t
     };
 
+    let bucket = clamped_t.round().clamp(0.0, u32::MAX as f64) as u32;
+    if let Some(cached) = state.preview_cache.get(&ep.id, bucket) {
+        return Ok(state.cached_binary_response("image/jpeg", 86400, cached));
+    }
+
     let _permit = state
         .preview_semaphore
         .acquire()
         .await
         .map_err(|e| NotflixError::Internal(format!("Preview semaphore closed: {e}")))?;
 
+    let ep_path = ep.file_path;
     let jpeg_opt =
-        run_blocking(move || extract_preview_frame_jpeg(Path::new(&ep.file_path), clamped_t))
-            .await?;
+        run_blocking(move || extract_preview_frame_jpeg(Path::new(&ep_path), clamped_t)).await?;
     drop(_permit);
 
     let bytes =
         jpeg_opt.ok_or_else(|| NotflixError::NotFound("Preview frame unavailable".to_string()))?;
+    state.preview_cache.insert(ep.id, bucket, bytes.clone());
     Ok(state.cached_binary_response("image/jpeg", 86400, bytes))
 }
 

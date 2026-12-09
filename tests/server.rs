@@ -876,10 +876,10 @@ async fn test_episode_preview_and_storyboard_endpoints() {
     fs::create_dir_all(&sprites_dir).unwrap();
     let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
     let meta = StoryboardMeta {
-        width: 160,
-        height: 90,
-        cols: 10,
-        rows: 2,
+        width: notflix::media::STORYBOARD_TILE_WIDTH,
+        height: notflix::media::STORYBOARD_TILE_HEIGHT,
+        cols: 12,
+        rows: 1,
         interval_sec: 10.0,
         frame_count: 12,
         duration_sec: 120.0,
@@ -898,8 +898,8 @@ async fn test_episode_preview_and_storyboard_endpoints() {
     assert_eq!(status, 200);
     assert_eq!(sb_ready["ready"], true);
     assert_eq!(sb_ready["generating"], false);
-    assert_eq!(sb_ready["width"], 160);
-    assert_eq!(sb_ready["height"], 90);
+    assert_eq!(sb_ready["width"], notflix::media::STORYBOARD_TILE_WIDTH);
+    assert_eq!(sb_ready["height"], notflix::media::STORYBOARD_TILE_HEIGHT);
     assert_eq!(
         sb_ready["image_url"],
         format!("/api/episodes/{ep_id}/storyboard/image")

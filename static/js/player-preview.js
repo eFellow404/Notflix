@@ -2,26 +2,36 @@ import { byId, encodePath } from "./utils.js";
 import { state } from "./state.js";
 
 const MAX_CACHED_FRAMES = 60;
-const STORYBOARD_POLL_MS = 2500;
-const MAX_STORYBOARD_POLLS = 25;
-const HOVER_DEBOUNCE_MS = 85;
+const STORYBOARD_POLL_MS = 1000;
+const MAX_STORYBOARD_POLLS = 60;
+const VIDEO_SEEK_MIN_DELTA_SEC = 0.4;
 
 let activeEpisodeId = null;
 let storyboard = null;
 let spriteLoaded = false;
 let previewDisabled = false;
-let previewMode = "hidden"; // "hidden" | "sprite" | "image"
+let previewMode = "hidden"; // "hidden" | "sprite" | "video" | "image"
 let lastTileIdx = -1;
 let lastFallbackUrl = null;
 
 let storyboardPollTimer = null;
 let storyboardPollCount = 0;
 let storyboardFetchController = null;
+let storyboardRequestedDuration = 0;
 let spritePreloader = null;
 
-let hoverDebounceTimer = null;
+let previewVideoAttachedId = null;
+let previewVideoFailed = false;
+let previewVideoListenersBound = false;
+let videoSeeking = false;
+let queuedVideoSeekSec = null;
+let lastVideoSeekedSec = null;
+
 let previewFetchController = null;
-let pendingBucket = null;
+let previewInFlight = false;
+let previewFetchEpisodeId = null;
+let previewFetchBucket = null;
+let queuedBucket = null;
 let lastHoverSec = null;
 
 let dom = null;
@@ -32,6 +42,7 @@ function getDom() {
     dom = {
       frame: byId("seekPreviewFrame"),
       sprite: byId("seekPreviewSprite"),
+      video: byId("seekPreviewVideo"),
       img: byId("seekPreviewImg"),
     };
   }
@@ -79,68 +90,74 @@ function cancelSpritePreloader() {
   }
 }
 
-function cancelHoverDebounce() {
-  if (hoverDebounceTimer) {
-    clearTimeout(hoverDebounceTimer);
-    hoverDebounceTimer = null;
-  }
-  pendingBucket = null;
-}
-
 function abortPreviewFetch() {
   if (previewFetchController) {
     previewFetchController.abort();
     previewFetchController = null;
   }
+  previewInFlight = false;
+  previewFetchEpisodeId = null;
+  previewFetchBucket = null;
+  queuedBucket = null;
+}
+
+function detachPreviewVideo() {
+  previewVideoAttachedId = null;
+  videoSeeking = false;
+  queuedVideoSeekSec = null;
+  lastVideoSeekedSec = null;
+  const { video } = getDom();
+  if (video && video.hasAttribute("src")) {
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
+function setModeVisibility(mode) {
+  const { frame, sprite, video, img } = getDom();
+  if (!frame || !sprite || !img) return;
+  frame.classList.toggle("hidden", mode === "hidden");
+  sprite.classList.toggle("hidden", mode !== "sprite");
+  video?.classList.toggle("hidden", mode !== "video");
+  img.classList.toggle("hidden", mode !== "image");
+  previewMode = mode;
 }
 
 function hidePreviewFrame() {
   if (previewMode === "hidden") return;
-  previewMode = "hidden";
   lastTileIdx = -1;
   lastFallbackUrl = null;
-  const { frame, sprite, img } = getDom();
-  frame?.classList.add("hidden");
-  sprite?.classList.add("hidden");
-  img?.classList.add("hidden");
+  setModeVisibility("hidden");
 }
 
 function showSpriteFrame(sb, hoverSec) {
-  const { interval, frameCount, cols, frameW, frameH } = sb;
+  const { interval, frameCount, cols, rows } = sb;
   const idx = Math.max(0, Math.min(frameCount - 1, Math.floor(hoverSec / interval)));
   if (previewMode === "sprite" && idx === lastTileIdx) return;
 
-  const { frame, sprite, img } = getDom();
-  if (!frame || !sprite || !img) return;
+  const { sprite } = getDom();
+  if (!sprite) return;
 
   if (previewMode !== "sprite") {
-    frame.style.width = `${frameW}px`;
-    frame.style.height = `${frameH}px`;
-    sprite.classList.remove("hidden");
-    img.classList.add("hidden");
-    frame.classList.remove("hidden");
-    previewMode = "sprite";
     lastFallbackUrl = null;
+    setModeVisibility("sprite");
   }
   const col = idx % cols;
   const row = Math.floor(idx / cols);
-  sprite.style.backgroundPosition = `${-col * frameW}px ${-row * frameH}px`;
+  const colPct = cols > 1 ? (col / (cols - 1)) * 100 : 0;
+  const rowPct = rows > 1 ? (row / (rows - 1)) * 100 : 0;
+  sprite.style.backgroundPosition = `${colPct}% ${rowPct}%`;
   lastTileIdx = idx;
 }
 
 function showFallbackImage(objectUrl) {
   if (previewMode === "image" && objectUrl === lastFallbackUrl) return;
-  const { frame, sprite, img } = getDom();
-  if (!frame || !sprite || !img) return;
+  const { img } = getDom();
+  if (!img) return;
 
   if (previewMode !== "image") {
-    frame.style.width = "";
-    frame.style.height = "";
-    img.classList.remove("hidden");
-    sprite.classList.add("hidden");
-    frame.classList.remove("hidden");
-    previewMode = "image";
     lastTileIdx = -1;
+    setModeVisibility("image");
   }
   if (objectUrl !== lastFallbackUrl) {
     img.src = objectUrl;
@@ -148,8 +165,98 @@ function showFallbackImage(objectUrl) {
   }
 }
 
-async function fetchStoryboard(episode, durationSec) {
-  if (!episode || activeEpisodeId !== episode.id) return;
+function showPreviewVideoFrame() {
+  if (previewMode !== "video") {
+    lastTileIdx = -1;
+    lastFallbackUrl = null;
+    setModeVisibility("video");
+  }
+}
+
+function startVideoSeek(video, targetSec) {
+  videoSeeking = true;
+  lastVideoSeekedSec = targetSec;
+  try {
+    if (typeof video.fastSeek === "function") {
+      video.fastSeek(targetSec);
+    } else {
+      video.currentTime = targetSec;
+    }
+  } catch {
+    videoSeeking = false;
+  }
+}
+
+function bindPreviewVideoListeners(video) {
+  if (previewVideoListenersBound || !video) return;
+  previewVideoListenersBound = true;
+
+  video.addEventListener("seeked", () => {
+    const epId = activeEpisodeId;
+    if (!epId || previewVideoAttachedId !== epId || spriteLoaded || state.remuxMode) {
+      videoSeeking = false;
+      return;
+    }
+    videoSeeking = false;
+    if (lastHoverSec !== null) {
+      showPreviewVideoFrame();
+    }
+    if (
+      queuedVideoSeekSec !== null &&
+      (lastVideoSeekedSec === null || Math.abs(queuedVideoSeekSec - lastVideoSeekedSec) >= VIDEO_SEEK_MIN_DELTA_SEC)
+    ) {
+      const nextSec = queuedVideoSeekSec;
+      queuedVideoSeekSec = null;
+      startVideoSeek(video, nextSec);
+    } else {
+      queuedVideoSeekSec = null;
+    }
+  });
+
+  video.addEventListener("error", () => {
+    const failedEpId = previewVideoAttachedId;
+    if (!failedEpId) return;
+    previewVideoFailed = true;
+    detachPreviewVideo();
+    if (activeEpisodeId === failedEpId && lastHoverSec !== null && !spriteLoaded) {
+      queueServerPreview(failedEpId, lastHoverSec, state.currentEpisode?.duration_sec || 0);
+    }
+  });
+}
+
+function seekPreviewVideo(epId, hoverSec) {
+  const { video } = getDom();
+  if (!video) return false;
+  bindPreviewVideoListeners(video);
+
+  if (previewVideoAttachedId !== epId) {
+    previewVideoAttachedId = epId;
+    videoSeeking = false;
+    queuedVideoSeekSec = null;
+    lastVideoSeekedSec = null;
+    video.src = `/api/episodes/${encodePath(epId)}/stream`;
+  }
+
+  if (videoSeeking) {
+    queuedVideoSeekSec = hoverSec;
+    return true;
+  }
+
+  if (
+    lastVideoSeekedSec !== null &&
+    Math.abs(hoverSec - lastVideoSeekedSec) < VIDEO_SEEK_MIN_DELTA_SEC &&
+    video.readyState >= 2
+  ) {
+    showPreviewVideoFrame();
+    return true;
+  }
+
+  startVideoSeek(video, hoverSec);
+  return true;
+}
+
+async function fetchStoryboard(episodeId, durationSec) {
+  if (!episodeId || activeEpisodeId !== episodeId) return;
 
   if (storyboardFetchController) {
     storyboardFetchController.abort();
@@ -158,7 +265,8 @@ async function fetchStoryboard(episode, durationSec) {
   const { signal } = storyboardFetchController;
 
   const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
-  const url = `/api/episodes/${encodePath(episode.id)}/storyboard?duration=${encodeURIComponent(dur)}`;
+  storyboardRequestedDuration = dur;
+  const url = `/api/episodes/${encodePath(episodeId)}/storyboard?duration=${encodeURIComponent(dur)}`;
 
   let data;
   try {
@@ -169,7 +277,7 @@ async function fetchStoryboard(episode, durationSec) {
     return;
   }
 
-  if (activeEpisodeId !== episode.id || !data) return;
+  if (activeEpisodeId !== episodeId || !data) return;
 
   if (data.ready && data.image_url) {
     cancelSpritePreloader();
@@ -178,23 +286,21 @@ async function fetchStoryboard(episode, durationSec) {
     spritePreloader = preloader;
     preloader.onload = () => {
       if (spritePreloader === preloader) spritePreloader = null;
-      if (activeEpisodeId !== episode.id) return;
+      if (activeEpisodeId !== episodeId) return;
       const { sprite } = getDom();
       if (!sprite) return;
 
       const cols = Math.max(1, Number(data.cols) || 1);
       const rows = Math.max(1, Number(data.rows) || 1);
-      const frameW = Math.max(1, Number(data.width) || 160);
-      const frameH = Math.max(1, Number(data.height) || 90);
       const interval = Math.max(0.1, Number(data.interval_sec) || 1);
       const frameCount = Math.max(1, Number(data.frame_count) || 1);
 
-      storyboard = { interval, frameCount, cols, frameW, frameH };
+      storyboard = { interval, frameCount, cols, rows };
       sprite.style.backgroundImage = `url("${imgUrl}")`;
-      sprite.style.backgroundSize = `${cols * frameW}px ${rows * frameH}px`;
+      sprite.style.backgroundSize = `${cols * 100}% ${rows * 100}%`;
       spriteLoaded = true;
-      cancelHoverDebounce();
       abortPreviewFetch();
+      detachPreviewVideo();
 
       if (lastHoverSec !== null) {
         showSpriteFrame(storyboard, lastHoverSec);
@@ -208,13 +314,15 @@ async function fetchStoryboard(episode, durationSec) {
     storyboardPollCount += 1;
     storyboardPollTimer = setTimeout(() => {
       storyboardPollTimer = null;
-      fetchStoryboard(episode, dur);
+      fetchStoryboard(episodeId, dur);
     }, STORYBOARD_POLL_MS);
   }
 }
 
 async function fetchOnDemandPreview(epId, bucket) {
-  abortPreviewFetch();
+  previewInFlight = true;
+  previewFetchEpisodeId = epId;
+  previewFetchBucket = bucket;
   previewFetchController = new AbortController();
   const { signal } = previewFetchController;
 
@@ -245,35 +353,81 @@ async function fetchOnDemandPreview(epId, bucket) {
     }
   } catch {
     // Aborted or offline: fail silently without disturbing playback
+  } finally {
+    if (previewFetchEpisodeId === epId && previewFetchBucket === bucket) {
+      previewFetchController = null;
+      previewInFlight = false;
+      const next = queuedBucket;
+      queuedBucket = null;
+      if (
+        next !== null &&
+        next !== bucket &&
+        activeEpisodeId === epId &&
+        !previewDisabled &&
+        lastHoverSec !== null &&
+        !(storyboard && spriteLoaded)
+      ) {
+        if (frameCache.has(next)) {
+          const cachedUrl = frameCache.get(next);
+          frameCache.delete(next);
+          frameCache.set(next, cachedUrl);
+          showFallbackImage(cachedUrl);
+        } else {
+          fetchOnDemandPreview(epId, next);
+        }
+      }
+    }
   }
 }
 
-export function isStoryboardLoaded(episodeId) {
-  return Boolean(episodeId && activeEpisodeId === episodeId && spriteLoaded);
+function queueServerPreview(epId, hoverSec, durationSec) {
+  if (previewDisabled) {
+    hidePreviewFrame();
+    return;
+  }
+
+  const step = durationSec > 3600 ? 5 : 2;
+  const bucket = Math.max(0, Math.round(hoverSec / step) * step);
+
+  if (frameCache.has(bucket)) {
+    const url = frameCache.get(bucket);
+    frameCache.delete(bucket);
+    frameCache.set(bucket, url);
+    queuedBucket = null;
+    showFallbackImage(url);
+    return;
+  }
+
+  if (previewInFlight) {
+    if (previewFetchEpisodeId === epId && previewFetchBucket !== bucket) {
+      queuedBucket = bucket;
+    }
+    return;
+  }
+
+  fetchOnDemandPreview(epId, bucket);
 }
 
 export function resetPreviewForEpisode(episode, durationSec = 0) {
   const prevEpisodeId = activeEpisodeId;
   stopStoryboardPolling();
   cancelSpritePreloader();
-  cancelHoverDebounce();
   abortPreviewFetch();
+  detachPreviewVideo();
 
   if (!episode || episode.id !== prevEpisodeId) {
     revokeFrameCache();
     previewDisabled = false;
+    previewVideoFailed = false;
   }
 
   storyboard = null;
   spriteLoaded = false;
   storyboardPollCount = 0;
+  storyboardRequestedDuration = 0;
   lastHoverSec = null;
 
-  const { frame, sprite, img } = getDom();
-  if (frame) {
-    frame.style.width = "";
-    frame.style.height = "";
-  }
+  const { sprite, img } = getDom();
   if (sprite) {
     sprite.style.backgroundImage = "";
     sprite.style.backgroundPosition = "";
@@ -287,7 +441,23 @@ export function resetPreviewForEpisode(episode, durationSec = 0) {
   activeEpisodeId = episode ? episode.id : null;
   if (!episode) return;
 
-  fetchStoryboard(episode, durationSec);
+  fetchStoryboard(episode.id, durationSec);
+}
+
+export function updatePreviewDuration(episodeId, durationSec) {
+  if (
+    !episodeId ||
+    activeEpisodeId !== episodeId ||
+    spriteLoaded ||
+    !Number.isFinite(durationSec) ||
+    durationSec < 2 ||
+    storyboardRequestedDuration >= 2
+  ) {
+    return;
+  }
+  stopStoryboardPolling();
+  storyboardPollCount = 0;
+  fetchStoryboard(episodeId, durationSec);
 }
 
 export function updateHoverPreview(hoverSec, durationSec) {
@@ -299,49 +469,22 @@ export function updateHoverPreview(hoverSec, durationSec) {
   lastHoverSec = hoverSec;
 
   if (storyboard && spriteLoaded) {
-    cancelHoverDebounce();
     showSpriteFrame(storyboard, hoverSec);
     return;
   }
 
-  if (previewDisabled) {
-    hidePreviewFrame();
-    return;
-  }
-
   const epId = state.currentEpisode.id;
-  const step = durationSec > 3600 ? 5 : 2;
-  const bucket = Math.max(0, Math.round(hoverSec / step) * step);
-
-  if (frameCache.has(bucket)) {
-    const url = frameCache.get(bucket);
-    frameCache.delete(bucket);
-    frameCache.set(bucket, url);
-    cancelHoverDebounce();
-    abortPreviewFetch();
-    showFallbackImage(url);
+  if (!state.remuxMode && !previewVideoFailed && seekPreviewVideo(epId, hoverSec)) {
     return;
   }
 
-  if (hoverDebounceTimer && pendingBucket === bucket) {
-    return;
-  }
-
-  cancelHoverDebounce();
-  pendingBucket = bucket;
-  hoverDebounceTimer = setTimeout(() => {
-    hoverDebounceTimer = null;
-    pendingBucket = null;
-    if (activeEpisodeId !== epId || previewDisabled || (storyboard && spriteLoaded)) {
-      return;
-    }
-    fetchOnDemandPreview(epId, bucket);
-  }, HOVER_DEBOUNCE_MS);
+  queueServerPreview(epId, hoverSec, durationSec);
 }
 
 export function hideHoverPreview() {
   lastHoverSec = null;
-  cancelHoverDebounce();
+  queuedVideoSeekSec = null;
+  queuedBucket = null;
 }
 
 export function clearHoverPreview() {

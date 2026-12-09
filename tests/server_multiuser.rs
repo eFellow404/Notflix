@@ -808,6 +808,27 @@ async fn test_chunked_uploads_visibility_watch_isolation_roles_and_cleanup() {
         .await;
     assert_eq!(status, StatusCode::OK);
 
+    // Unauthenticated preview & storyboard on private episode -> 401
+    let (status, _, _) = h
+        .send(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/preview?t=5"),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = h
+        .send(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/storyboard"),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     for other_cookie in [&admin_cookie, &carol_cookie] {
         let (status, _, _) = h
             .json_req(
@@ -828,7 +849,50 @@ async fn test_chunked_uploads_visibility_watch_isolation_roles_and_cleanup() {
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = h
+            .send(
+                "GET",
+                &format!("/api/episodes/{priv_ep_id}/preview?t=5"),
+                &[("Cookie", other_cookie.as_str())],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = h
+            .send(
+                "GET",
+                &format!("/api/episodes/{priv_ep_id}/storyboard"),
+                &[("Cookie", other_cookie.as_str())],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    // Owner Bob can access storyboard (200) and gets 400 on invalid preview timestamp
+    let (status, _, bob_sb) = h
+        .json_req(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/storyboard"),
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(bob_sb["ready"].is_boolean());
+    assert!(bob_sb["generating"].is_boolean());
+
+    let (status, _, _) = h
+        .json_req(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/preview?t=-1"),
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // 7. Path traversal & invalid extension rejection (400)
     for bad_path in [

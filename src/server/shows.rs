@@ -16,10 +16,11 @@ use crate::storage::{NotflixStore, UserScope, WatchHistoryExport};
 use crate::util::{canonicalize_clean, expand_tilde_str, resolve_path};
 
 use super::auth::{AdminScope, AuthScope};
+use super::intros;
 use super::uploads::resolve_managed_media_subdir;
 use super::{
-    binary_response, deserialize_opt_lenient_string, json_no_store, media_cache_control,
-    opt_trimmed, parse_json, read_file_or_not_found, resolve_canonical, run_blocking, AppState,
+    deserialize_opt_lenient_string, json_no_store, opt_trimmed, parse_json, read_file_or_not_found,
+    resolve_canonical, run_blocking, AppState,
 };
 
 // ---------------------------------------------------------------------------
@@ -264,6 +265,10 @@ pub(super) async fn handle_create_show(
         })
         .await?;
 
+    if show.media_type != "movie" && ll.len() >= 2 {
+        intros::enqueue_background_scan(&state, show.id.clone(), false);
+    }
+
     Ok(json_no_store(
         StatusCode::CREATED,
         json!({ "show": show, "linked_list": ll.to_json() }),
@@ -340,6 +345,7 @@ pub(super) async fn handle_delete_show(
         .store
         .delete_show_for(&show_id, &scope)?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+    state.intro_jobs.remove(&show_id);
 
     if deleted_show.is_managed_upload {
         if let Some(media_root) = state.server_config.media_root.clone() {
@@ -375,6 +381,10 @@ pub(super) async fn handle_rescan_show(
         .with_store(move |s| s.rescan_show_for(&show_id, reset_order, &scope))
         .await?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
+    if diff.added > 0 && show.media_type != "movie" && ll.len() >= 2 {
+        intros::enqueue_background_scan(&state, show.id.clone(), false);
+    }
 
     Ok(json_no_store(
         StatusCode::OK,
@@ -554,8 +564,7 @@ pub(super) async fn handle_show_poster(
         })
         .await?;
 
-    let cache_control = media_cache_control(state.server_config.auth_enabled, 3600);
-    Ok(binary_response(StatusCode::OK, mime, &cache_control, bytes))
+    Ok(state.cached_binary_response(mime, 3600, bytes))
 }
 
 pub(super) async fn handle_export_library(
@@ -565,9 +574,7 @@ pub(super) async fn handle_export_library(
     let export = state
         .with_store(move |s| s.export_watch_history_for(&scope))
         .await?;
-    let payload = serde_json::to_value(export)
-        .map_err(|e| NotflixError::Internal(format!("Failed to serialize export: {e}")))?;
-    let mut resp = json_no_store(StatusCode::OK, payload);
+    let mut resp = json_no_store(StatusCode::OK, export);
     resp.headers_mut().insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment; filename=\"notflix-watch-history.json\""),

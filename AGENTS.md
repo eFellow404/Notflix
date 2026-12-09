@@ -25,13 +25,13 @@ This document is the authoritative reference for future AI agents and contributo
 | `src/linked_list.rs` | Arena-backed `EpisodeLinkedList` doubly linked list (`head`, `tail`, `current`, `prev`/`next`, `free_list` O(1) reuse) |
 | `src/storage/` | SQLite WAL persistence (`mod.rs`, `schema.rs`, `users.rs`, `uploads.rs`, `shows.rs`, `episodes.rs`, `history.rs`): non-destructive `ALTER TABLE` migrations, multi-user accounts/sessions/passcode settings, `UserScope` per-user watch state & visibility filtering, upload sessions, lock-free disk rescanning, portable JSON watch-history export/import |
 | `src/ffmpeg_bin.rs` | Managed `ffmpeg`/`ffprobe` binary resolution (`NOTFLIX_FFMPEG_PATH`/`NOTFLIX_FFPROBE_PATH` → system `PATH` → `~/.notflix/bin/`), background first-run downloader with ELF/Mach-O/PE magic-byte validation, atomic `.part` staging, stale partial cleanup, and offline-safe status tracking |
-| `src/media/` | Media delivery & inspection (`mod.rs`, `streaming.rs`, `probe.rs`, `artwork.rs`): HTTP 206 byte-range video streaming (256 KiB chunks), `ffprobe` audio stream inspection, on-the-fly `ffmpeg` fragmented-MP4 audio remux streaming, show poster & episode thumbnail discovery/caching |
+| `src/media/` | Media delivery & inspection (`mod.rs`, `streaming.rs`, `probe.rs`, `artwork.rs`, `preview.rs`): HTTP 206 byte-range video streaming (256 KiB chunks), `ffprobe` audio stream inspection, on-the-fly `ffmpeg` fragmented-MP4 audio remux streaming, show poster & episode thumbnail discovery/caching, seek-bar hover frame previews & storyboard sprite generation |
 | `src/subtitles.rs` | Subtitle `.srt`/`.vtt` discovery (same folder + `Subs/`/`Subtitles/` + nested stem folders), language/tag parsing, pure-Rust SRT→WebVTT conversion (UTF-8 & Latin-1) |
 | `src/chapters/` | Pure-Rust MKV (EBML) and MP4 (`chpl`/`trak`) chapter parser + intro & outro chapter classifiers (`mod.rs`, `mkv.rs`, `mp4.rs`) |
-| `src/intro_detector/` | Modular intro & outro fingerprinting (`mod.rs`, `audio.rs`, `matching/{mod,pairwise,consensus,template}.rs`): 24-band Goertzel + CMN audio vectors (with short-episode scan cap), 5s block cross-episode discovery, adaptive background thresholding, exact multi-episode consensus (`P(k)`) boundary refinement, two-phase `IntroTemplate` discovery & windowed (`offset_sec`) extrapolation, tail outro matching |
+| `src/intro_detector/` | Modular server-side intro & outro fingerprinting (`mod.rs`, `pipeline.rs`, `audio.rs`, `visual.rs`, `refine.rs`, `matching/{mod,pairwise,consensus,template}.rs`): per-season grouping, 8 kHz / 0.5s 24-band spectral + 12-bin Chroma + CMN audio vectors (4-wide Goertzel), `ffmpeg` `16×12` RGB24 visual fallback, ±1.5s silence-dip & `.srt`/`.vtt` dialogue boundary snapping, 5s block cross-episode discovery, consensus boundary refinement, and two-phase `IntroTemplate` extrapolation |
 | `src/updater/` | Dual-mode offline-safe updater (`mod.rs`, `backup.rs`, `git.rs`, `release.rs`, `startup.rs`): Git fast-forward updater + GitHub Releases standalone binary updater, WAL-safe SQLite backups, ELF/PE/Mach-O magic-byte validation, atomic binary swap & `.old` cleanup |
 | `src/server/` | Modular Axum router (`mod.rs`, `auth.rs`, `uploads.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`) |
-| `static/` | Embedded web UI (`index.html`, `styles.css`, `app.js`, `js/{state,utils,auth,upload,library,library-modals,sidebar,seasons,player,player-tracks,player-controls,intro,intro-visual,updater}.js` — `intro-visual.js` is lazy-loaded only when client visual scan is needed) |
+| `static/` | Embedded web UI (`index.html`, `styles.css`, `app.js`, `js/{state,utils,auth,upload,library,library-modals,sidebar,seasons,player,player-tracks,player-controls,player-preview,intro,updater}.js` — intro detection is 100% server-side; `intro.js` polls server scan progress) |
 
 ---
 
@@ -68,16 +68,17 @@ This document is the authoritative reference for future AI agents and contributo
 - Fullscreen **CC** toggle button (`#ctrlSubBtn`), `C` keyboard shortcut to cycle subtitle tracks/Off, dynamic `<track>` attachment, and persisted preference in `localStorage` (`notflix.subtitles`).
 
 ### E. Automatic Intro & Outro (Credits) Detection
-- **3-Tier Intro Detection** (`POST /api/shows/{id}/detect-intros`):
+- **4-Stage Server-Only Pipeline** (`POST /api/shows/{id}/detect-intros`, `GET /api/shows/{id}/intro-status`):
   1. Pure-Rust embedded MKV/MP4 chapter markers (`Opening`, `Intro`, `OP`, `Theme Song`).
-  2. Optional `ffmpeg` 24-band Goertzel + Cepstral Mean Normalization (CMN) audio fingerprinting (with a short-episode scan cap).
-  3. Zero-dependency browser visual frame fingerprinting (`8×6` Luma + `4×3` per-channel Chroma vectors via `static/js/intro-visual.js`, lazy-loaded by `static/js/intro.js`).
-- **Precision Zero-Bleed Boundary Matching**: 5-second block cross-episode discovery + adaptive background thresholding + exact multi-episode consensus (`P(k)`) boundary refinement prevent pre-intro and post-intro bleed (including correlated color-cast footage, opening bumpers/fanfares, and adjacent fades/coincidental frames) without any ±1 halo expansion.
-- **Two-Phase Reference-to-All-Episodes Extrapolation**: Discovers a reusable `IntroTemplate` (`discover_intro_template`) on reference episodes and extrapolates it to every remaining episode via `match_episodes_against_template` (supporting windowed `offset_sec` scans and removing the old 24-episode cap). In the browser, non-reference episodes run a fast 5s coarse probe followed by a fine verification window around candidate matches.
-- Fullscreen **Skip Intro** overlay (`S` shortcut), highlighted seekbar intro segment, and manual intro start/end editor (`PATCH /api/episodes/{id}/intro`).
+  2. Server-side `ffmpeg` 8 kHz / 0.5s Goertzel spectral + 12-bin Chroma audio fingerprinting across episodes.
+  3. Server-side `ffmpeg` `16×12` RGB24 visual frame fingerprinting fallback when audio matching finds no intro (zero browser video/canvas scanning).
+  4. ±1.5s audio silence-dip + `.srt`/`.vtt` dialogue boundary snapping for clean cut points.
+- **Per-Season Grouping & Precision Boundary Matching**: Episodes are grouped per season so shows whose theme changes across seasons detect each season's intro cleanly; 5-second block cross-episode discovery + adaptive background thresholding + exact multi-episode consensus (`P(k)`) boundary refinement + `IntroTemplate` extrapolation prevent pre-intro and post-intro bleed across all episodes.
+- **Background Job Queue & Auto-Scan on Ingest**: `IntroJobManager` runs detection jobs asynchronously on the server (automatically queued on folder add, rescan, or upload finalization, as well as manual `✦ Detect`) without duplicate jobs; `static/js/intro.js` polls `GET /api/shows/{id}/intro-status` for live phase/progress updates.
+- Fullscreen **Skip Intro** overlay (`S` shortcut), highlighted seekbar intro segment, and manual intro start/end editor (`PATCH /api/episodes/{id}/intro`, gated to show owners/admins).
 - **Outro / Credits Detection** for Smart **Up Next**:
   - Persists `outro_start_sec` and `outro_source` in SQLite via non-destructive migration.
-  - Detects closing credits via embedded chapters (`End Credits`, `Credits`, `Ending`, `Outro`, `ED`, etc. in the final 45%), optional `ffmpeg -sseof -180` tail audio fingerprinting, or browser `tail_fingerprints` (last 120s visual scan when duration ≥ 240s).
+  - Detects closing credits via embedded chapters (`End Credits`, `Credits`, `Ending`, `Outro`, `ED`, etc. in the final 45%) or server-side `ffmpeg -sseof -180` tail audio/visual fingerprinting.
   - Triggers `#upNextCard` when `currentTime >= outro_start_sec` (falling back to final 15s when duration > 45s) and draws `#seekOutroMarker` on the seekbar.
 
 ### F. Playback UX, Timeplace Persistence & Shortcuts
@@ -113,8 +114,8 @@ This document is the authoritative reference for future AI agents and contributo
 - **Non-Blocking Background Provisioning** (`src/ffmpeg_bin.rs`): On startup (unless disabled via `--no-ffmpeg-download` or `NOTFLIX_AUTO_FFMPEG=0`), if `ffmpeg` or `ffprobe` is not already available via explicit environment overrides or system `PATH`, Notflix downloads the missing platform binaries in the background into `~/.notflix/bin/` (configurable via `NOTFLIX_FFMPEG_DIR`).
 - **Resolution Priority**: `NOTFLIX_FFMPEG_PATH` / `NOTFLIX_FFPROBE_PATH` → system `PATH` → managed `~/.notflix/bin/`.
 - **Validation & Atomic Staging**: Streams binaries with size bounds, validates ELF (Linux), Mach-O / fat (macOS), or PE (Windows) magic bytes, writes to temporary `.part.` files before atomically renaming into place (`0o755` on Unix), and cleans up stale `.part.` files from interrupted runs.
-- **Offline-Safe Fallback**: Network failures, unreachable hosts, and invalid/truncated responses fail cleanly without blocking startup or leaving partial files behind; direct playback, embedded chapters, and browser visual intro/outro detection continue to work seamlessly.
-- **UI Wait Coordination**: Download status and progress are reported via `GET /api/health` (`ffmpeg_status`, `ffmpeg_available`, `ffprobe_available`), allowing the web UI to coordinate and wait for an active `ffmpeg` download during intro detection before falling back to browser visual fingerprinting.
+- **Offline-Safe Fallback**: Network failures, unreachable hosts, and invalid/truncated responses fail cleanly without blocking startup or leaving partial files behind; direct playback and embedded chapter detection continue to work seamlessly.
+- **Background Coordination**: Download status and progress are reported via `GET /api/health` (`ffmpeg_status`, `ffmpeg_available`, `ffprobe_available`) and `GET /api/shows/{id}/intro-status` (`ffmpeg_downloading`, `ffmpeg_progress`), allowing server-side `IntroJobManager` jobs to wait for an active `ffmpeg` download while the web UI displays live progress.
 
 ### L. Dedicated Multi-User Web Server (`notflix-server`) & Browser Uploads
 - **Separate Server Executable (`src/bin/notflix-server.rs`)**: Leaves the normal local single-user `notflix` binary completely unchanged while exposing a headless multi-user web server sharing the same core library and embedded `static/` UI (exact UI parity once signed in).
@@ -191,13 +192,17 @@ This document is the authoritative reference for future AI agents and contributo
 - `POST /api/shows/{id}/rescan`
 - `POST /api/shows/{id}/next` | `POST /api/shows/{id}/prev` | `POST /api/shows/{id}/select`
 - `POST /api/shows/{id}/reorder`
-- `POST /api/shows/{id}/detect-intros` (detects intros + outros; returns `ffmpeg_downloading`/`ffmpeg_progress` to coordinate with an in-flight managed `ffmpeg` download; returns `intro_template` and accepts `intro_template` + windowed `offset_sec` fingerprints for two-phase extrapolation)
+- `POST /api/shows/{id}/detect-intros` (queues server-side background intro + outro detection via `IntroJobManager` or returns immediate chapter/cached results; accepts `{ force }`)
+- `GET /api/shows/{id}/intro-status` (returns live background scan progress: `{ scanning, phase, completed, total, detected_count, method, error, ffmpeg_downloading, ffmpeg_progress }`)
 - `POST /api/shows/{id}/watched`
 - `PATCH/POST /api/episodes/{id}/progress`
 - `PATCH/POST /api/episodes/{id}/intro`
 - `GET /api/episodes/{id}/tracks`
 - `GET /api/episodes/{id}/subtitles/{index}`
 - `GET /api/episodes/{id}/thumbnail`
+- `GET /api/episodes/{id}/preview`
+- `GET /api/episodes/{id}/storyboard`
+- `GET /api/episodes/{id}/storyboard/image`
 - `GET/HEAD /api/episodes/{id}/stream` (supports `?remux=1&start=<sec>&audio=<idx>`)
 - `GET/HEAD /` and `GET/HEAD /static/{*path}` (embedded frontend)
 

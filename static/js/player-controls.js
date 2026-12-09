@@ -10,6 +10,7 @@ import {
 } from "./utils.js";
 import { getEffectiveDuration, getEffectiveTime, state } from "./state.js";
 import { skipIntro, updateSkipIntroVisibility } from "./intro.js";
+import { hideHoverPreview, updateHoverPreview } from "./player-preview.js";
 import { cycleAudioTrack, cycleSubtitles, startRemuxStream } from "./player-tracks.js";
 
 let controlHooks = {
@@ -25,12 +26,22 @@ let controlHooks = {
 let dom = null;
 let lastControlsShowAt = 0;
 let lastTimeText = "";
+let lastPct = -1;
 let lastAriaVal = -1;
 let lastBufferedWidth = "";
 let lastPlayIconKey = "";
+let lastVol = null;
 let lastMuteIconKey = "";
 let lastFsIconKey = "";
 let lastSpeedText = "";
+let lastAutoplay = null;
+
+let cachedSeekRect = null;
+let cachedTipHalfW = 84;
+let tipVisible = false;
+let lastHoverLabel = "";
+let lastHoverLeft = null;
+let lastHoverRatio = 0;
 
 function getDom() {
   if (!dom) {
@@ -42,6 +53,7 @@ function getDom() {
       seekProgress: byId("seekProgress"),
       seekThumb: byId("seekThumb"),
       seekHoverTip: byId("seekHoverTip"),
+      seekHoverTime: byId("seekHoverTime"),
       ctrlPlayBtn: byId("ctrlPlayBtn"),
       ctrlTimeDisplay: byId("ctrlTimeDisplay"),
       ctrlVolumeSlider: byId("ctrlVolumeSlider"),
@@ -49,7 +61,6 @@ function getDom() {
       ctrlSpeedBtn: byId("ctrlSpeedBtn"),
       ctrlAutoplayBtn: byId("ctrlAutoplayBtn"),
       ctrlFullscreenBtn: byId("ctrlFullscreenBtn"),
-      ctrlNextEpBtn: byId("ctrlNextEpBtn"),
       playerControls: byId("playerControls"),
       upNextCard: byId("upNextCard"),
       skipIntroOverlay: byId("skipIntroOverlay"),
@@ -63,7 +74,7 @@ function getDom() {
   return dom;
 }
 
-export function getFullscreenElement() {
+function getFullscreenElement() {
   return document.fullscreenElement || document.webkitFullscreenElement || null;
 }
 
@@ -72,7 +83,7 @@ export function exitFullscreenSafe() {
   (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
 }
 
-export function isStageFullscreen() {
+function isStageFullscreen() {
   return getFullscreenElement() === getDom().stage;
 }
 
@@ -86,15 +97,22 @@ function toggleFullscreen() {
   }
 }
 
+function clearTimer(key) {
+  if (state[key]) {
+    clearTimeout(state[key]);
+    state[key] = null;
+  }
+}
+
 export function clearControlsTimers() {
-  if (state.controlsHideTimer) {
-    clearTimeout(state.controlsHideTimer);
-    state.controlsHideTimer = null;
-  }
-  if (state.clickToggleTimer) {
-    clearTimeout(state.clickToggleTimer);
-    state.clickToggleTimer = null;
-  }
+  clearTimer("controlsHideTimer");
+  clearTimer("clickToggleTimer");
+  cachedSeekRect = null;
+}
+
+export function pinControlsVisible() {
+  getDom().stage.classList.remove("controls-hidden");
+  clearTimer("controlsHideTimer");
 }
 
 export function showControlsTemporarily({ fromMouseMove = false } = {}) {
@@ -105,10 +123,7 @@ export function showControlsTemporarily({ fromMouseMove = false } = {}) {
   }
   lastControlsShowAt = now;
   stage.classList.remove("controls-hidden");
-  if (state.controlsHideTimer) {
-    clearTimeout(state.controlsHideTimer);
-    state.controlsHideTimer = null;
-  }
+  clearTimer("controlsHideTimer");
   if (!video.paused && !state.isSeeking) {
     state.controlsHideTimer = setTimeout(() => {
       if (!video.paused && !state.isSeeking) {
@@ -132,6 +147,14 @@ function toggleMute() {
   const { video } = getDom();
   video.muted = !video.muted;
   updateTransportStateUI();
+  showControlsTemporarily();
+}
+
+function seekRelative(deltaSec) {
+  const { video } = getDom();
+  const dur = getEffectiveDuration(video);
+  const maxSec = dur > 0 ? dur : Infinity;
+  controlHooks.seekToTime(Math.max(0, Math.min(maxSec, getEffectiveTime(video) + deltaSec)));
   showControlsTemporarily();
 }
 
@@ -161,8 +184,12 @@ export function updateTimeAndSeekUI() {
     ctrlTimeDisplay.textContent = timeText;
   }
 
-  seekProgress.style.width = `${pct}%`;
-  seekThumb.style.left = `${pct}%`;
+  if (pct !== lastPct) {
+    lastPct = pct;
+    const pctStr = `${pct}%`;
+    seekProgress.style.width = pctStr;
+    seekThumb.style.left = pctStr;
+  }
 
   const roundedPct = Math.round(pct);
   if (roundedPct !== lastAriaVal) {
@@ -201,7 +228,10 @@ export function updateTransportStateUI() {
   }
 
   const effectiveVol = v.muted ? 0 : v.volume;
-  ctrlVolumeSlider.value = String(effectiveVol);
+  if (effectiveVol !== lastVol) {
+    lastVol = effectiveVol;
+    ctrlVolumeSlider.value = String(effectiveVol);
+  }
 
   const muteKey = effectiveVol === 0 ? "volMute" : effectiveVol < 0.5 ? "volLow" : "volHigh";
   if (muteKey !== lastMuteIconKey) {
@@ -215,7 +245,10 @@ export function updateTransportStateUI() {
     ctrlSpeedBtn.textContent = speedText;
   }
 
-  ctrlAutoplayBtn.classList.toggle("is-on", state.autoplayNext);
+  if (state.autoplayNext !== lastAutoplay) {
+    lastAutoplay = state.autoplayNext;
+    ctrlAutoplayBtn.classList.toggle("is-on", state.autoplayNext);
+  }
 
   const fsKey = isStageFullscreen() ? "fsExit" : "fsEnter";
   if (fsKey !== lastFsIconKey) {
@@ -250,11 +283,27 @@ function seekFromRatio(ratio, { commit = true } = {}) {
   updateSkipIntroVisibility();
 }
 
-function seekFromClientX(clientX, { commit = true, rect = null } = {}) {
-  const barRect = rect || getDom().seekBar.getBoundingClientRect();
-  if (!barRect.width) return;
-  const ratio = (clientX - barRect.left) / barRect.width;
-  seekFromRatio(ratio, { commit });
+function getSeekRect() {
+  if (!cachedSeekRect || cachedSeekRect.width <= 0) {
+    cachedSeekRect = getDom().seekBar.getBoundingClientRect();
+  }
+  return cachedSeekRect;
+}
+
+function clampHoverLeft(barWidth, ratio) {
+  return Math.round(
+    barWidth <= cachedTipHalfW * 2
+      ? barWidth / 2
+      : Math.max(cachedTipHalfW, Math.min(barWidth - cachedTipHalfW, ratio * barWidth))
+  );
+}
+
+function hideSeekHover() {
+  if (tipVisible) {
+    tipVisible = false;
+    getDom().seekHoverTip.classList.add("hidden");
+  }
+  hideHoverPreview();
 }
 
 function bindCinemaControls() {
@@ -263,7 +312,7 @@ function bindCinemaControls() {
     stage,
     seekBar,
     seekHoverTip,
-    ctrlNextEpBtn,
+    seekHoverTime,
     ctrlVolumeSlider,
     playerControls,
     upNextCard,
@@ -276,10 +325,6 @@ function bindCinemaControls() {
   byId("nextEpBtn").addEventListener("click", () => controlHooks.goNextEpisode());
   byId("quickNextBtn").addEventListener("click", (ev) => {
     ev.stopPropagation();
-    controlHooks.goNextEpisode();
-  });
-  ctrlNextEpBtn.addEventListener("click", () => {
-    ctrlNextEpBtn.blur();
     controlHooks.goNextEpisode();
   });
   byId("upNextPlayBtn").addEventListener("click", () => controlHooks.goNextEpisode());
@@ -303,15 +348,12 @@ function bindCinemaControls() {
     const pos = getEffectiveTime(video) || ep.position_sec || 0;
     const audioIdx = state.audioTracks[0]?.index ?? state.activeAudioIndex ?? 0;
     const ok = await startRemuxStream(ep, pos, audioIdx, { autoPlay: true });
-    if (ok) {
-      showToast("Reloading episode via ffmpeg remux…");
-    }
+    if (ok) showToast("Reloading episode via ffmpeg remux…");
   });
 
   video.addEventListener("click", () => {
     if (state.clickToggleTimer) {
-      clearTimeout(state.clickToggleTimer);
-      state.clickToggleTimer = null;
+      clearTimer("clickToggleTimer");
       return;
     }
     state.clickToggleTimer = setTimeout(() => {
@@ -321,10 +363,7 @@ function bindCinemaControls() {
   });
 
   video.addEventListener("dblclick", () => {
-    if (state.clickToggleTimer) {
-      clearTimeout(state.clickToggleTimer);
-      state.clickToggleTimer = null;
-    }
+    clearTimer("clickToggleTimer");
     toggleFullscreen();
   });
 
@@ -342,15 +381,8 @@ function bindCinemaControls() {
   };
 
   bindCtrlBtn("ctrlPlayBtn", togglePlayPause);
-  bindCtrlBtn("ctrlBackBtn", () => {
-    controlHooks.seekToTime(Math.max(0, getEffectiveTime(video) - 10));
-    showControlsTemporarily();
-  });
-  bindCtrlBtn("ctrlFwdBtn", () => {
-    const dur = getEffectiveDuration(video);
-    controlHooks.seekToTime(Math.min(dur || Infinity, getEffectiveTime(video) + 10));
-    showControlsTemporarily();
-  });
+  bindCtrlBtn("ctrlBackBtn", () => seekRelative(-10));
+  bindCtrlBtn("ctrlFwdBtn", () => seekRelative(10));
   bindCtrlBtn("ctrlMuteBtn", toggleMute);
   bindCtrlBtn("ctrlSubBtn", () => {
     cycleSubtitles({ fromKeyboard: false });
@@ -367,6 +399,7 @@ function bindCinemaControls() {
     updateTransportStateUI();
     showToast(`Autoplay next episode: ${state.autoplayNext ? "On" : "Off"}`);
   });
+  bindCtrlBtn("ctrlNextEpBtn", () => controlHooks.goNextEpisode());
   bindCtrlBtn("ctrlFullscreenBtn", toggleFullscreen);
 
   ctrlVolumeSlider.addEventListener("input", () => {
@@ -378,38 +411,78 @@ function bindCinemaControls() {
   });
 
   const onFsChange = () => {
+    cachedSeekRect = null;
     updateTransportStateUI();
     showControlsTemporarily();
   };
   document.addEventListener("fullscreenchange", onFsChange);
   document.addEventListener("webkitfullscreenchange", onFsChange);
+  window.addEventListener("resize", () => {
+    cachedSeekRect = null;
+  });
 
-  // Interactive seek bar with clamped hover tooltip (single layout read per move)
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect?.width ?? 0;
+        if (w <= 0) continue;
+        cachedTipHalfW = Math.max(30, w / 2);
+        if (tipVisible && cachedSeekRect && cachedSeekRect.width > 0) {
+          const leftPx = clampHoverLeft(cachedSeekRect.width, lastHoverRatio);
+          if (leftPx !== lastHoverLeft) {
+            lastHoverLeft = leftPx;
+            seekHoverTip.style.left = `${leftPx}px`;
+          }
+        }
+      }
+    }).observe(seekHoverTip);
+  }
+
+  // Interactive seek bar with cached geometry (0 forced reflows per move)
+  seekBar.addEventListener("pointerenter", () => {
+    cachedSeekRect = seekBar.getBoundingClientRect();
+  });
+
   seekBar.addEventListener("pointerdown", (ev) => {
     state.isSeeking = true;
     seekBar.classList.add("dragging");
     seekBar.setPointerCapture?.(ev.pointerId);
-    seekFromClientX(ev.clientX, { commit: !state.remuxMode });
+    const rect = (cachedSeekRect = seekBar.getBoundingClientRect());
+    if (rect.width > 0) {
+      seekFromRatio((ev.clientX - rect.left) / rect.width, { commit: !state.remuxMode });
+    }
   });
 
   seekBar.addEventListener("pointermove", (ev) => {
     const dur = getEffectiveDuration(video);
-    const rect = seekBar.getBoundingClientRect();
+    const rect = getSeekRect();
     const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
     if (Number.isFinite(dur) && dur > 0) {
+      lastHoverRatio = ratio;
       const hoverSec = ratio * dur;
-      const clampedPx = Math.max(30, Math.min(rect.width - 30, ratio * rect.width));
-      seekHoverTip.style.left = `${clampedPx}px`;
       const ep = state.currentEpisode;
       const inHoverIntro =
         hasValidIntro(ep) && hoverSec >= ep.intro_start_sec && hoverSec <= ep.intro_end_sec;
       const inHoverOutro = hasValidOutro(ep, dur) && hoverSec >= ep.outro_start_sec;
-      seekHoverTip.textContent = inHoverIntro
+      const label = inHoverIntro
         ? `${formatTime(hoverSec)} · Intro`
         : inHoverOutro
         ? `${formatTime(hoverSec)} · Credits`
         : formatTime(hoverSec);
-      seekHoverTip.classList.remove("hidden");
+      if (label !== lastHoverLabel) {
+        lastHoverLabel = label;
+        seekHoverTime.textContent = label;
+      }
+      updateHoverPreview(hoverSec, dur);
+      if (!tipVisible) {
+        tipVisible = true;
+        seekHoverTip.classList.remove("hidden");
+      }
+      const leftPx = clampHoverLeft(rect.width, ratio);
+      if (leftPx !== lastHoverLeft) {
+        lastHoverLeft = leftPx;
+        seekHoverTip.style.left = `${leftPx}px`;
+      }
     }
     if (state.isSeeking) {
       seekFromRatio(ratio, { commit: false });
@@ -419,6 +492,7 @@ function bindCinemaControls() {
   const finishSeek = (ev, { commit }) => {
     if (!state.isSeeking) return;
     state.isSeeking = false;
+    cachedSeekRect = null;
     seekBar.classList.remove("dragging");
     if (seekBar.hasPointerCapture?.(ev.pointerId)) {
       seekBar.releasePointerCapture?.(ev.pointerId);
@@ -432,7 +506,7 @@ function bindCinemaControls() {
       controlHooks.saveCurrentProgress({ immediate: true });
     } else {
       state.pendingRemuxSeekSec = null;
-      seekHoverTip.classList.add("hidden");
+      hideSeekHover();
       updateTimeAndSeekUI();
     }
     showControlsTemporarily();
@@ -443,20 +517,21 @@ function bindCinemaControls() {
 
   seekBar.addEventListener("pointerleave", () => {
     if (!state.isSeeking) {
-      seekHoverTip.classList.add("hidden");
+      cachedSeekRect = null;
+      hideSeekHover();
     }
   });
 
   // Utility strip disclosure panels
-  toggleDetailsBtn.addEventListener("click", () => {
-    const open = detailsPanel.classList.toggle("hidden") === false;
-    toggleDetailsBtn.setAttribute("aria-expanded", String(open));
-  });
-
-  toggleShortcutsBtn.addEventListener("click", () => {
-    const open = shortcutsPanel.classList.toggle("hidden") === false;
-    toggleShortcutsBtn.setAttribute("aria-expanded", String(open));
-  });
+  for (const [btn, panel] of [
+    [toggleDetailsBtn, detailsPanel],
+    [toggleShortcutsBtn, shortcutsPanel],
+  ]) {
+    btn.addEventListener("click", () => {
+      const open = panel.classList.toggle("hidden") === false;
+      btn.setAttribute("aria-expanded", String(open));
+    });
+  }
 }
 
 function bindKeyboardShortcuts() {
@@ -476,57 +551,74 @@ function bindKeyboardShortcuts() {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
     if (tag === "BUTTON" && ev.code !== "Space") return;
 
-    if (ev.code === "Space" || ev.key === "k" || ev.key === "K") {
+    if (ev.code === "Space") {
       if (tag === "BUTTON" && !stage.contains(ev.target)) return;
       ev.preventDefault();
       togglePlayPause();
-    } else if (ev.key === "ArrowRight") {
-      ev.preventDefault();
-      const dur = getEffectiveDuration(video);
-      controlHooks.seekToTime(Math.min(dur || Infinity, getEffectiveTime(video) + 10));
-      showControlsTemporarily();
-    } else if (ev.key === "ArrowLeft") {
-      ev.preventDefault();
-      controlHooks.seekToTime(Math.max(0, getEffectiveTime(video) - 10));
-      showControlsTemporarily();
-    } else if (ev.key === "ArrowUp") {
-      ev.preventDefault();
-      video.muted = false;
-      video.volume = Math.min(1, Math.round((video.volume + 0.1) * 100) / 100);
-      showControlsTemporarily();
-    } else if (ev.key === "ArrowDown") {
-      ev.preventDefault();
-      video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
-      showControlsTemporarily();
-    } else if (ev.key === "s" || ev.key === "S") {
-      if (state.activeShow?.media_type !== "movie" && !skipIntroOverlay.classList.contains("hidden")) {
+      return;
+    }
+
+    const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+    switch (key) {
+      case "k":
         ev.preventDefault();
-        skipIntro();
-      }
-    } else if (ev.key === "c" || ev.key === "C") {
-      ev.preventDefault();
-      cycleSubtitles({ fromKeyboard: true });
-      showControlsTemporarily();
-    } else if (ev.key === "m" || ev.key === "M") {
-      ev.preventDefault();
-      toggleMute();
-    } else if (ev.key === "n" || ev.key === "N") {
-      if (state.activeShow?.media_type !== "movie") {
+        togglePlayPause();
+        break;
+      case "ArrowRight":
         ev.preventDefault();
-        controlHooks.goNextEpisode();
-      }
-    } else if (ev.key === "p" || ev.key === "P") {
-      if (state.activeShow?.media_type !== "movie") {
+        seekRelative(10);
+        break;
+      case "ArrowLeft":
         ev.preventDefault();
-        controlHooks.goPrevEpisode();
-      }
-    } else if (ev.key === "r" || ev.key === "R") {
-      ev.preventDefault();
-      controlHooks.seekToTime(0);
-      controlHooks.saveCurrentProgress({ immediate: true });
-    } else if (ev.key === "f" || ev.key === "F") {
-      ev.preventDefault();
-      toggleFullscreen();
+        seekRelative(-10);
+        break;
+      case "ArrowUp":
+        ev.preventDefault();
+        video.muted = false;
+        video.volume = Math.min(1, Math.round((video.volume + 0.1) * 100) / 100);
+        showControlsTemporarily();
+        break;
+      case "ArrowDown":
+        ev.preventDefault();
+        video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
+        showControlsTemporarily();
+        break;
+      case "s":
+        if (state.activeShow?.media_type !== "movie" && !skipIntroOverlay.classList.contains("hidden")) {
+          ev.preventDefault();
+          skipIntro();
+        }
+        break;
+      case "c":
+        ev.preventDefault();
+        cycleSubtitles({ fromKeyboard: true });
+        showControlsTemporarily();
+        break;
+      case "m":
+        ev.preventDefault();
+        toggleMute();
+        break;
+      case "n":
+        if (state.activeShow?.media_type !== "movie") {
+          ev.preventDefault();
+          controlHooks.goNextEpisode();
+        }
+        break;
+      case "p":
+        if (state.activeShow?.media_type !== "movie") {
+          ev.preventDefault();
+          controlHooks.goPrevEpisode();
+        }
+        break;
+      case "r":
+        ev.preventDefault();
+        controlHooks.seekToTime(0);
+        controlHooks.saveCurrentProgress({ immediate: true });
+        break;
+      case "f":
+        ev.preventDefault();
+        toggleFullscreen();
+        break;
     }
   });
 }

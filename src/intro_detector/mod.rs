@@ -1,31 +1,45 @@
-//! Cross-episode TV intro detection engine.
+//! Cross-episode TV intro and outro detection engine.
 //!
 //! Combines three complementary strategies with zero mandatory external dependencies:
 //! 1. Container chapter markers (pure-Rust MKV/WebM EBML and MP4 `chpl` parsing via [`crate::chapters`]).
-//! 2. Server-side acoustic fingerprinting + cross-episode diagonal alignment when `ffmpeg` is available (system `PATH` or auto-downloaded).
-//! 3. Shared fingerprint consensus matching that also accepts browser-extracted visual frame fingerprints.
+//! 2. Server-side 8 kHz spectral+chroma acoustic fingerprinting + silence/subtitle boundary snapping
+//!    when `ffmpeg` is available (system `PATH` or auto-downloaded).
+//! 3. Server-side `16x12` YCbCr visual frame fingerprinting fallback when `ffmpeg` is available, plus
+//!    shared consensus matching that also accepts browser-extracted visual frame fingerprints.
 
 mod audio;
 mod matching;
-
-use std::collections::HashMap;
-use std::path::PathBuf;
+mod pipeline;
+mod refine;
+mod visual;
 
 use serde::{Deserialize, Serialize};
-
-use crate::ffmpeg_bin::resolve_ffmpeg;
 
 pub use crate::chapters::{
     detect_intro_from_chapters, detect_outro_from_chapters, extract_chapters, extract_mkv_chapters,
     extract_mp4_chapters, is_intro_chapter_title, is_outro_chapter_title, ChapterMarker,
 };
 pub use audio::{
-    extract_audio_fingerprint, extract_audio_fingerprint_from_pcm, extract_tail_audio_fingerprint,
-    DEFAULT_AUDIO_SCAN_SEC,
+    extract_audio_analysis, extract_audio_analysis_from_pcm, extract_audio_fingerprint,
+    extract_audio_fingerprint_from_pcm, extract_tail_audio_fingerprint, AudioAnalysis,
+    DEFAULT_AUDIO_SCAN_SEC, DEFAULT_AUDIO_STEP_SEC, HIGH_RES_AUDIO_SAMPLE_RATE,
 };
 pub use matching::{
     discover_intro_template, discover_intro_template_default, find_shared_intros,
     find_shared_intros_default, find_shared_outros, match_episodes_against_template,
+};
+pub use pipeline::{
+    detect_chapters_server, detect_show_intros_server, detect_show_outros_server,
+    detect_show_server, detect_show_server_with_chapters, ChapterScanResult, ServerDetectionReport,
+    ServerEpisodeInput, ServerScanProgress,
+};
+pub use refine::{
+    guard_span_with_subtitles, parse_vtt_cues, refine_span_with_episode_subtitles,
+    snap_span_to_silence, SubtitleCue,
+};
+pub use visual::{
+    extract_tail_visual_fingerprint, extract_visual_fingerprint,
+    extract_visual_fingerprint_from_rgb24, VISUAL_FRAME_BYTES, VISUAL_HEIGHT, VISUAL_WIDTH,
 };
 
 /// Minimum valid intro length in seconds.
@@ -34,10 +48,6 @@ pub const MIN_INTRO_SEC: f64 = 12.0;
 pub const MAX_INTRO_SEC: f64 = 180.0;
 
 const MIN_STEP_SEC: f64 = 0.25;
-const SHORT_EPISODE_CAP_MIN_DUR_SEC: f64 = 120.0;
-const SHORT_EPISODE_SCAN_FRACTION: f64 = 0.55;
-const OUTRO_TAIL_SCAN_SEC: f64 = 180.0;
-const OUTRO_TAIL_STEP_SEC: f64 = 0.5;
 
 /// Detected or manually assigned intro timestamp range for an episode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +98,29 @@ impl EpisodeFingerprint {
         };
         self
     }
+}
+
+#[inline]
+pub(super) fn round2(value: f64) -> f64 {
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+/// Compute the `q`-quantile in O(N) average time using `select_nth_unstable_by`
+/// (bit-for-bit identical to sorting with `f64::total_cmp`).
+pub(super) fn percentile(samples: &mut [f64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let clamped = q.clamp(0.0, 1.0);
+    let idx = (((samples.len() - 1) as f64) * clamped).round() as usize;
+    let idx = idx.min(samples.len() - 1);
+    let (_, nth, _) = samples.select_nth_unstable_by(idx, f64::total_cmp);
+    *nth
 }
 
 /// Zero-mean, unit-L2 normalize a feature vector in place in a single variance pass.
@@ -172,129 +205,4 @@ pub fn build_fingerprint(
         source,
         min_std,
     )
-}
-
-/// Run server-side intro detection for a show's episodes.
-///
-/// `episodes` is a slice of `(episode_id, file_path, duration_sec)` tuples.
-/// Returns `(detected_map, method_used, needs_client_visual_scan)`.
-pub fn detect_show_intros_server(
-    episodes: &[(String, PathBuf, f64)],
-    use_ffmpeg: bool,
-) -> (HashMap<String, IntroSpan>, String, bool) {
-    let mut detected: HashMap<String, IntroSpan> = HashMap::new();
-
-    // Layer 1: Fast container chapter markers (works with zero external dependencies)
-    for (ep_id, path, dur) in episodes {
-        if !path.exists() {
-            continue;
-        }
-        let chapters = extract_chapters(path);
-        if let Some(span) = detect_intro_from_chapters(&chapters, *dur) {
-            detected.insert(ep_id.clone(), span);
-        }
-    }
-
-    if !detected.is_empty() && detected.len() >= (episodes.len() / 2).max(1) {
-        return (detected, "chapters".to_string(), false);
-    }
-
-    if episodes.len() < 2 {
-        let method = if detected.is_empty() {
-            "insufficient_episodes"
-        } else {
-            "chapters"
-        };
-        return (detected, method.to_string(), false);
-    }
-
-    // Layer 2: FFmpeg acoustic fingerprinting when installed
-    if use_ffmpeg && resolve_ffmpeg().is_some() {
-        let mut fps = Vec::new();
-        for (ep_id, path, dur) in episodes {
-            let max_sec = if dur.is_finite() && *dur > SHORT_EPISODE_CAP_MIN_DUR_SEC {
-                (*dur * SHORT_EPISODE_SCAN_FRACTION).min(DEFAULT_AUDIO_SCAN_SEC)
-            } else {
-                DEFAULT_AUDIO_SCAN_SEC
-            };
-            if let Some(fp) = extract_audio_fingerprint(path, ep_id, max_sec, 1.0) {
-                fps.push(fp);
-            }
-        }
-        if fps.len() >= 2 {
-            let audio_matches = find_shared_intros_default(&fps);
-            if !audio_matches.is_empty() {
-                for (ep_id, span) in audio_matches {
-                    // Keep explicit named chapter matches if already found
-                    detected.entry(ep_id).or_insert(span);
-                }
-                return (detected, "audio".to_string(), false);
-            }
-        }
-    }
-
-    // Layer 3: Signal browser to run zero-dependency visual frame fingerprinting
-    let method = if detected.is_empty() {
-        "visual_needed"
-    } else {
-        "chapters"
-    };
-    (detected, method.to_string(), true)
-}
-
-/// Run server-side outro/credits detection for a show's episodes.
-///
-/// Tier 1 parses container chapter markers (MKV/WebM/MP4) with zero external dependencies.
-/// Tier 2 optionally extracts tail audio fingerprints via `ffmpeg` and matches repeating
-/// ending sequences across episodes not already detected from chapters.
-pub fn detect_show_outros_server(
-    episodes: &[(String, PathBuf, f64)],
-    use_ffmpeg: bool,
-) -> HashMap<String, IntroSpan> {
-    let mut results: HashMap<String, IntroSpan> = HashMap::new();
-
-    // Tier 1: Container chapter markers
-    for (ep_id, path, dur) in episodes {
-        if !path.exists() {
-            continue;
-        }
-        let chapters = extract_chapters(path);
-        if let Some(span) = detect_outro_from_chapters(&chapters, *dur) {
-            results.insert(ep_id.clone(), span);
-        }
-    }
-
-    // Tier 2: Optional FFmpeg tail acoustic fingerprinting for remaining episodes
-    if use_ffmpeg
-        && episodes.len() >= 2
-        && results.len() < episodes.len()
-        && resolve_ffmpeg().is_some()
-    {
-        let mut fps = Vec::new();
-        for (ep_id, path, dur) in episodes {
-            if !path.exists() {
-                continue;
-            }
-            if !dur.is_finite() || *dur < 0.0 || (*dur > 0.0 && *dur < OUTRO_TAIL_SCAN_SEC) {
-                continue;
-            }
-            if let Some(fp) = extract_tail_audio_fingerprint(
-                path,
-                ep_id,
-                *dur,
-                OUTRO_TAIL_SCAN_SEC,
-                OUTRO_TAIL_STEP_SEC,
-            ) {
-                fps.push(fp);
-            }
-        }
-        if fps.len() >= 2 {
-            let audio_matches = find_shared_outros(&fps);
-            for (ep_id, span) in audio_matches {
-                results.entry(ep_id).or_insert(span);
-            }
-        }
-    }
-
-    results
 }

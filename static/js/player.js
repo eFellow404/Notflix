@@ -3,7 +3,6 @@ import {
   byId,
   encodePath,
   formatTime,
-  hasValidIntro,
   hasValidOutro,
   setHidden,
   showToast,
@@ -18,8 +17,9 @@ import {
   updateEpisodeInState,
 } from "./state.js";
 import {
+  hideSkipIntro,
   refreshIntroUI,
-  runIntroDetection,
+  syncIntroScanStatus,
   updateSeekIntroHighlight,
   updateSkipIntroVisibility,
 } from "./intro.js";
@@ -36,11 +36,17 @@ import {
   clearControlsTimers,
   exitFullscreenSafe,
   initPlayerControls,
+  pinControlsVisible,
   showControlsTemporarily,
   updatePlayerControlsUI,
   updateTimeAndSeekUI,
   updateTransportStateUI,
 } from "./player-controls.js";
+import {
+  clearHoverPreview,
+  isStoryboardLoaded,
+  resetPreviewForEpisode,
+} from "./player-preview.js";
 
 export { updatePlayerControlsUI };
 
@@ -50,10 +56,46 @@ let callbacks = {
   closeOpenModal: () => false,
 };
 
+let dom = null;
+
+function getDom() {
+  if (!dom) {
+    dom = {
+      video: byId("videoPlayer"),
+      libraryView: byId("libraryView"),
+      watchView: byId("watchView"),
+      upNextCard: byId("upNextCard"),
+      upNextLabel: byId("upNextLabel"),
+      upNextTitle: byId("upNextTitle"),
+      quickNextTitle: byId("quickNextTitle"),
+      watchPositionLabel: byId("watchPositionLabel"),
+      metaAdjacent: byId("metaAdjacent"),
+      prevEpBtn: byId("prevEpBtn"),
+      nextEpBtn: byId("nextEpBtn"),
+      watchShowLink: byId("watchShowLink"),
+      watchEpCode: byId("watchEpCode"),
+      watchEpTitle: byId("watchEpTitle"),
+      stageShowTitle: byId("stageShowTitle"),
+      stageEpTitle: byId("stageEpTitle"),
+      metaRelativePath: byId("metaRelativePath"),
+      metaSortReason: byId("metaSortReason"),
+      saveStatusPill: byId("saveStatusPill"),
+      episodeList: byId("episodeList"),
+      toggleDetailsBtn: byId("toggleDetailsBtn"),
+      toggleShortcutsBtn: byId("toggleShortcutsBtn"),
+      playerSpinner: byId("playerSpinner"),
+      playerErrorBanner: byId("playerErrorBanner"),
+      playerErrorPath: byId("playerErrorPath"),
+      playerErrorMsg: byId("playerErrorMsg"),
+    };
+  }
+  return dom;
+}
+
 const isMovieMode = () => state.activeShow?.media_type === "movie";
 
 export function seekToTime(targetSec, { autoPlay = null } = {}) {
-  const video = byId("videoPlayer");
+  const { video } = getDom();
   const dur = getEffectiveDuration(video);
   const clamped = dur > 0 ? Math.max(0, Math.min(dur - 0.25, targetSec)) : Math.max(0, targetSec);
   if (state.remuxMode && state.currentEpisode) {
@@ -67,10 +109,10 @@ export function seekToTime(targetSec, { autoPlay = null } = {}) {
   updateSkipIntroVisibility();
 }
 
-export function setView(viewName) {
+function setView(viewName) {
   state.view = viewName;
   const isLibrary = viewName === "library";
-  byId("libraryView").classList.toggle("hidden", !isLibrary);
+  getDom().libraryView.classList.toggle("hidden", !isLibrary);
   setHidden(["watchView", "navLibraryBtn"], isLibrary);
 }
 
@@ -81,21 +123,22 @@ function cancelAutoplayCountdown() {
     state.autoplayTimer = null;
   }
   state.autoplayCountdown = 0;
-  byId("upNextLabel").textContent = "UP NEXT";
+  getDom().upNextLabel.textContent = "UP NEXT";
 }
 
 function startAutoplayCountdown() {
   cancelAutoplayCountdown();
   if (!state.autoplayNext || !state.currentEpisode?.next_id) return;
+  const { upNextLabel } = getDom();
   state.autoplayCountdown = 5;
-  byId("upNextLabel").textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
+  upNextLabel.textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
   state.autoplayTimer = setInterval(() => {
     state.autoplayCountdown -= 1;
     if (state.autoplayCountdown <= 0) {
       cancelAutoplayCountdown();
       goNextEpisode();
     } else {
-      byId("upNextLabel").textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
+      upNextLabel.textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
     }
   }, 1000);
 }
@@ -103,40 +146,47 @@ function startAutoplayCountdown() {
 export function refreshCurrentLinksUI() {
   const ep = state.currentEpisode;
   if (!ep || !state.linkedList) return;
+  const {
+    watchPositionLabel,
+    metaAdjacent,
+    prevEpBtn,
+    nextEpBtn,
+    quickNextTitle,
+    upNextTitle,
+  } = getDom();
+
   if (isMovieMode()) {
     setHidden(["quickNextBtn", "ctrlNextEpBtn"], true);
-    byId("watchPositionLabel").textContent = "";
-    byId("metaAdjacent").textContent = "Standalone Movie";
+    watchPositionLabel.textContent = "";
+    metaAdjacent.textContent = "Standalone Movie";
     return;
   }
-  byId("watchPositionLabel").textContent = describeEpisodePosition(
+  watchPositionLabel.textContent = describeEpisodePosition(
     ep,
     state.linkedList,
     state.episodeGroups
   );
   const prevNode = getEpisodeById(ep.prev_id);
   const nextNode = getEpisodeById(ep.next_id);
-  byId("metaAdjacent").textContent = `${prevNode ? prevNode.display_code : "Start"} ← ${ep.display_code} → ${nextNode ? nextNode.display_code : "End"}`;
+  metaAdjacent.textContent = `${prevNode ? prevNode.display_code : "Start"} ← ${ep.display_code} → ${nextNode ? nextNode.display_code : "End"}`;
 
-  const prevEpBtn = byId("prevEpBtn");
-  const nextEpBtn = byId("nextEpBtn");
   prevEpBtn.disabled = !prevNode;
   prevEpBtn.textContent = prevNode ? `← ${prevNode.display_code}` : "← Prev";
   nextEpBtn.disabled = !nextNode;
   nextEpBtn.textContent = nextNode ? `Next: ${nextNode.display_code} →` : "End of Show";
 
   if (nextNode) {
-    byId("quickNextTitle").textContent = nextNode.display_code;
-    byId("upNextTitle").textContent = `${nextNode.display_code} · ${nextNode.title}`;
+    quickNextTitle.textContent = nextNode.display_code;
+    upNextTitle.textContent = `${nextNode.display_code} · ${nextNode.title}`;
   }
   setHidden(["quickNextBtn", "ctrlNextEpBtn"], !nextNode);
 }
 
-export function loadEpisode(episode, { autoPlay = true, forceStartZero = false } = {}) {
+export function loadEpisode(episode, { autoPlay = true } = {}) {
   cancelAutoplayCountdown();
   const canonical = getEpisodeById(episode.id) || episode;
   let startAt = 0;
-  if (!forceStartZero && canonical.position_sec > 1) {
+  if (canonical.position_sec > 1) {
     const nearEnd =
       canonical.duration_sec > 0 && canonical.position_sec >= canonical.duration_sec * 0.95;
     startAt = nearEnd ? 0 : canonical.position_sec;
@@ -168,32 +218,47 @@ export function loadEpisode(episode, { autoPlay = true, forceStartZero = false }
   );
 
   const isMovie = isMovieMode();
-  byId("watchShowLink").textContent = state.activeShow.name;
-  byId("watchEpCode").textContent = isMovie ? "" : canonical.display_code;
-  byId("watchEpTitle").textContent = isMovie ? state.activeShow.name : canonical.title;
-  byId("stageShowTitle").textContent = isMovie ? "Movie" : state.activeShow.name;
-  byId("stageEpTitle").textContent = isMovie
+  const {
+    video,
+    watchShowLink,
+    watchEpCode,
+    watchEpTitle,
+    stageShowTitle,
+    stageEpTitle,
+    metaRelativePath,
+    metaSortReason,
+    saveStatusPill,
+  } = getDom();
+
+  watchShowLink.textContent = state.activeShow.name;
+  watchEpCode.textContent = isMovie ? "" : canonical.display_code;
+  watchEpTitle.textContent = isMovie ? state.activeShow.name : canonical.title;
+  stageShowTitle.textContent = isMovie ? "Movie" : state.activeShow.name;
+  stageEpTitle.textContent = isMovie
     ? state.activeShow.name
     : `${canonical.display_code} · ${canonical.title}`;
 
-  const metaRelativePath = byId("metaRelativePath");
   metaRelativePath.textContent = canonical.relative_path;
   metaRelativePath.title = canonical.file_path;
-  byId("metaSortReason").textContent = isMovie
+  metaSortReason.textContent = isMovie
     ? "Standalone Movie"
     : `${canonical.sort_reason} (${Math.round(canonical.confidence * 100)}%)`;
 
   refreshCurrentLinksUI();
-  byId("saveStatusPill").textContent =
+  saveStatusPill.textContent =
     startAt > 1 ? `Resuming ${formatTime(startAt)}` : "Starting at 0:00";
 
-  const videoPlayer = byId("videoPlayer");
-  videoPlayer.pause();
-  videoPlayer.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
-  videoPlayer.load();
+  video.pause();
+  video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
+  video.load();
 
   loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
-  if (!isMovie) refreshIntroUI();
+  resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
+  if (isMovie) {
+    hideSkipIntro();
+  } else {
+    refreshIntroUI();
+  }
   updatePlayerControlsUI();
   if (!isMovie) renderSeasonSidebar({ scrollToActive: true });
 }
@@ -206,11 +271,13 @@ export async function openShow(showId, opts = {}) {
     setLinkedList(data.linked_list);
 
     const isMovie = isMovieMode();
-    byId("watchView").classList.toggle("movie-mode", isMovie);
+    const { watchView, toggleDetailsBtn, toggleShortcutsBtn } = getDom();
+    watchView.classList.toggle("movie-mode", isMovie);
     resetSidebarFilters();
     setHidden(["detailsPanel", "shortcutsPanel"], true);
-    byId("toggleDetailsBtn").setAttribute("aria-expanded", "false");
-    byId("toggleShortcutsBtn").setAttribute("aria-expanded", "false");
+    for (const btn of [toggleDetailsBtn, toggleShortcutsBtn]) {
+      btn.setAttribute("aria-expanded", "false");
+    }
     setView("watch");
 
     if (data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
@@ -232,10 +299,10 @@ export async function openShow(showId, opts = {}) {
     state.activeGroupKey = findGroupKeyForEpisode(state.episodeGroups, current.id);
     loadEpisode(current, { autoPlay: Boolean(opts.autoPlay) });
 
-    // Automatically run intro detection once for multi-episode TV shows not yet scanned
+    // Sync with any active server-side intro scan or start one for unscanned multi-episode shows
     const eps = state.linkedList.episodes || [];
-    if (!isMovie && eps.length >= 2 && !state.activeShow.intro_scanned_at && !eps.some(hasValidIntro)) {
-      runIntroDetection(state.activeShow.id, { force: false, silent: true });
+    if (!isMovie && eps.length >= 2) {
+      syncIntroScanStatus(state.activeShow.id);
     }
   } catch (err) {
     if (err.status === 401 && state.authEnabled) return;
@@ -251,7 +318,7 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
   const now = Date.now();
   if (!immediate && now - state.lastSavedAt < 4500) return;
 
-  const video = byId("videoPlayer");
+  const { video, saveStatusPill, episodeList } = getDom();
   const pos = getEffectiveTime(video);
   const dur = getEffectiveDuration(video);
   const payload = {
@@ -272,9 +339,9 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
     const res = await api(endpoint, { method: "PATCH", body: JSON.stringify(payload) });
     const updated = res.episode;
     updateEpisodeInState(updated);
-    byId("saveStatusPill").textContent = `Saved ${formatTime(updated.position_sec)}`;
+    saveStatusPill.textContent = `Saved ${formatTime(updated.position_sec)}`;
 
-    const bar = byId("episodeList").querySelector(
+    const bar = episodeList.querySelector(
       `[data-ep-progress="${CSS.escape(String(updated.id))}"]`
     );
     if (bar) {
@@ -309,16 +376,17 @@ async function stepEpisode(direction) {
   }
 }
 
-export const goNextEpisode = () => stepEpisode("next");
-export const goPrevEpisode = () => stepEpisode("prev");
+const goNextEpisode = () => stepEpisode("next");
+const goPrevEpisode = () => stepEpisode("prev");
 
 function teardownWatchView({ clearSrc = false } = {}) {
   cancelAutoplayCountdown();
   clearControlsTimers();
+  clearHoverPreview();
   state.introScanToken += 1;
   state.introScanning = false;
   exitFullscreenSafe();
-  const video = byId("videoPlayer");
+  const { video, watchView } = getDom();
   if (video) {
     video.pause();
     if (clearSrc) {
@@ -326,7 +394,7 @@ function teardownWatchView({ clearSrc = false } = {}) {
       video.load();
     }
   }
-  byId("watchView")?.classList.remove("movie-mode");
+  watchView?.classList.remove("movie-mode");
   setView("library");
 }
 
@@ -346,16 +414,27 @@ export async function backToLibrary() {
 /* ==================== VIDEO EVENT BINDINGS ==================== */
 
 function onLoadedMetadata() {
-  const video = byId("videoPlayer");
+  const { video } = getDom();
   if (!state.remuxMode && state.pendingSeekSec > 0) {
     const maxSeek = Math.max(0, (video.duration || state.pendingSeekSec) - 0.5);
     video.currentTime = Math.min(state.pendingSeekSec, maxSeek);
   }
   state.pendingSeekSec = null;
 
+  if (
+    state.currentEpisode &&
+    (!state.currentEpisode.duration_sec || state.currentEpisode.duration_sec <= 0) &&
+    Number.isFinite(video.duration) &&
+    video.duration > 0 &&
+    !isStoryboardLoaded(state.currentEpisode.id)
+  ) {
+    resetPreviewForEpisode(state.currentEpisode, video.duration);
+  }
+
   syncSubtitleTrackModes();
   if (isMovieMode()) {
-    setHidden(["seekIntroRange", "seekOutroMarker", "skipIntroOverlay"], true);
+    setHidden(["seekIntroRange", "seekOutroMarker"], true);
+    hideSkipIntro();
   } else {
     updateSeekIntroHighlight();
     updateSkipIntroVisibility();
@@ -370,7 +449,7 @@ function onLoadedMetadata() {
 }
 
 function onTimeUpdate() {
-  const video = byId("videoPlayer");
+  const { video, upNextCard } = getDom();
   saveCurrentProgress({ immediate: false });
   updateTimeAndSeekUI();
 
@@ -383,11 +462,11 @@ function onTimeUpdate() {
     const hasOutro = hasValidOutro(ep, dur);
     const shouldShow = hasOutro ? cur >= ep.outro_start_sec : dur > 45 && dur - cur <= 15;
     const shouldHide = hasOutro ? cur < ep.outro_start_sec - 1 : dur - cur > 16;
-    const upNextCard = byId("upNextCard");
+    const isVisible = !upNextCard.classList.contains("hidden");
 
     if (shouldShow && state.upNextDismissedFor !== ep.id) {
-      upNextCard.classList.remove("hidden");
-    } else if (shouldHide) {
+      if (!isVisible) upNextCard.classList.remove("hidden");
+    } else if (shouldHide && isVisible) {
       upNextCard.classList.add("hidden");
       cancelAutoplayCountdown();
     }
@@ -398,36 +477,35 @@ function onTimeUpdate() {
 function onPause() {
   saveCurrentProgress({ immediate: true });
   updateTransportStateUI();
-  byId("playerStage").classList.remove("controls-hidden");
-  if (state.controlsHideTimer) {
-    clearTimeout(state.controlsHideTimer);
-    state.controlsHideTimer = null;
-  }
+  pinControlsVisible();
 }
 
 async function onEnded() {
   await saveCurrentProgress({ immediate: true, watched: true });
   updatePlayerControlsUI();
-  byId("skipIntroOverlay").classList.add("hidden");
-  byId("playerStage").classList.remove("controls-hidden");
+  hideSkipIntro();
+  pinControlsVisible();
   if (!isMovieMode()) {
     renderSeasonSidebar();
     if (state.currentEpisode?.next_id) {
-      byId("upNextCard").classList.remove("hidden");
+      getDom().upNextCard.classList.remove("hidden");
       startAutoplayCountdown();
     }
   }
 }
 
 function onVideoError() {
-  byId("playerSpinner").classList.add("hidden");
+  const { playerSpinner, playerErrorBanner, playerErrorPath, playerErrorMsg } = getDom();
+  playerSpinner.classList.add("hidden");
   const ep = state.currentEpisode;
   if (!ep) return;
-  byId("playerErrorBanner").classList.remove("hidden");
-  byId("playerErrorPath").textContent = ep.file_path;
-  byId("playerErrorMsg").textContent = state.ffmpegAvailable
-    ? "Your browser could not natively decode this DVD rip's codec (common with raw .vob, .avi, or AC3 audio). Remuxing to H.264/AAC .mp4 will make it play smoothly in-browser."
-    : "Your browser could not natively decode this file's container/codec (common with raw .vob, .avi, or AC3 audio tracks). Convert or remux to H.264/AAC .mp4 (e.g. via HandBrake or ffmpeg) for direct browser playback.";
+  playerErrorBanner.classList.remove("hidden");
+  playerErrorPath.textContent = ep.file_path;
+  playerErrorMsg.textContent =
+    "Your browser could not natively decode this DVD rip's codec (common with raw .vob, .avi, or AC3 audio). " +
+    (state.ffmpegAvailable
+      ? "Remuxing to H.264/AAC .mp4 will make it play smoothly in-browser."
+      : "Convert or remux to H.264/AAC .mp4 (e.g. via HandBrake or ffmpeg) for direct browser playback.");
 }
 
 function saveProgressBeacon() {
@@ -437,8 +515,7 @@ function saveProgressBeacon() {
 }
 
 function bindVideoEvents() {
-  const video = byId("videoPlayer");
-  const spinner = byId("playerSpinner");
+  const { video, playerSpinner: spinner } = getDom();
 
   for (const [ev, hide] of [
     ["loadstart", false],
@@ -474,6 +551,7 @@ function bindVideoEvents() {
 
 export function initPlayer(hooks = {}) {
   callbacks = { ...callbacks, ...hooks };
+  getDom();
   initPlayerTracks({ onControlsUpdate: updatePlayerControlsUI });
   initPlayerControls({
     seekToTime,

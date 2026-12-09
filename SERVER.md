@@ -43,7 +43,7 @@ cargo build --release --bin notflix-server
 # Binary is at ./target/release/notflix-server
 ```
 
-> **Tip (`ffmpeg`):** Installing system `ffmpeg` (e.g. `sudo apt install -y ffmpeg` on Raspberry Pi/Linux) enables instant audio track probing, on-the-fly AAC audio remuxing for DVD rips (AC3/DTS/TrueHD), episode thumbnails, and fast audio intro detection. If `ffmpeg` isn't installed, `notflix-server` will also attempt to download it automatically into `~/.notflix/bin/` (disable with `--no-ffmpeg-download`).
+> **Tip (`ffmpeg`):** Installing system `ffmpeg` (e.g. `sudo apt install -y ffmpeg` on Raspberry Pi/Linux) enables instant audio track probing, on-the-fly AAC audio remuxing for DVD rips (AC3/DTS/TrueHD), episode thumbnails, and automatic server-side audio/visual intro & outro detection. If `ffmpeg` isn't installed, `notflix-server` will also attempt to download it automatically into `~/.notflix/bin/` (disable with `--no-ffmpeg-download`).
 
 ---
 
@@ -188,6 +188,8 @@ Choose one of two Tailscale options depending on who is connecting:
 4. Click **Start Upload**. Large files stream in 4 MiB chunks with automatic retries on Wi-Fi hiccups, live speed/ETA display, and a Cancel button.
 
 > **Admins** also see a **Server Folder** tab inside `+ Add Media` to import existing folders already sitting on the Raspberry Pi inside `--media-root` without re-uploading them.
+
+> **Automatic Intro & Outro Detection:** After a TV show is uploaded or added, intro & outro detection runs automatically in the background on the server (with zero browser video scanning), showing live progress in the player and enabling **Skip Intro** and **Up Next** for all viewers.
 
 ### Managing Your Uploads
 - Click the **Rename / Edit** icon on any show or movie you own to rename it or switch its visibility between **Shared** and **Private**.

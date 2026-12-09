@@ -20,9 +20,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use crate::error::{NotflixError, Result};
 use crate::ffmpeg_bin::FfmpegManager;
@@ -34,7 +34,7 @@ use crate::util::{canonicalize_clean, resolve_path};
 pub use auth::SESSION_COOKIE_NAME;
 pub use uploads::{cleanup_stale_uploads, CHUNK_SIZE_BYTES};
 
-/// Maximum allowed JSON request payload (12 MiB, covers large visual fingerprint batches).
+/// Maximum allowed JSON request payload (12 MiB).
 pub const MAX_JSON_BODY_BYTES: usize = 12 * 1024 * 1024;
 
 /// Default minimum free disk space reserved on the server media root (2 GiB).
@@ -81,6 +81,9 @@ pub struct AppState {
     pub quiet: bool,
     pub server_config: ServerConfig,
     pub(super) ffmpeg_manager: Arc<FfmpegManager>,
+    pub(super) intro_jobs: Arc<intros::IntroJobManager>,
+    pub(super) preview_semaphore: Arc<Semaphore>,
+    pub(super) storyboard_jobs: Arc<episodes::StoryboardManager>,
     rate_limiter: Arc<auth::LoginRateLimiter>,
     upload_batches: Arc<uploads::UploadBatchCache>,
 }
@@ -108,6 +111,9 @@ impl AppState {
             quiet,
             server_config: ServerConfig::local(),
             ffmpeg_manager: Arc::new(FfmpegManager::new_disabled()),
+            intro_jobs: Arc::new(intros::IntroJobManager::new()),
+            preview_semaphore: Arc::new(Semaphore::new(2)),
+            storyboard_jobs: Arc::new(episodes::StoryboardManager::new()),
             rate_limiter: Arc::new(auth::LoginRateLimiter::new()),
             upload_batches: Arc::new(uploads::UploadBatchCache::new()),
         }
@@ -153,6 +159,21 @@ impl AppState {
     {
         let state = self.clone();
         run_blocking(move || f(&state)).await?
+    }
+
+    pub(super) fn cached_binary_response(
+        &self,
+        content_type: &str,
+        max_age_secs: u32,
+        body: Vec<u8>,
+    ) -> Response {
+        let scope = if self.server_config.auth_enabled {
+            "private"
+        } else {
+            "public"
+        };
+        let cache_control = format!("{scope}, max-age={max_age_secs}");
+        binary_response(StatusCode::OK, content_type, &cache_control, body)
     }
 }
 
@@ -211,6 +232,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/shows/{id}/detect-intros",
             post(intros::handle_detect_intros),
         )
+        .route(
+            "/api/shows/{id}/intro-status",
+            get(intros::handle_intro_status),
+        )
         .route("/api/shows/{id}/watched", post(shows::handle_bulk_watched))
         .route(
             "/api/episodes/{id}/progress",
@@ -231,6 +256,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/episodes/{id}/thumbnail",
             get(episodes::handle_episode_thumbnail),
+        )
+        .route(
+            "/api/episodes/{id}/preview",
+            get(episodes::handle_episode_preview),
+        )
+        .route(
+            "/api/episodes/{id}/storyboard",
+            get(episodes::handle_episode_storyboard),
+        )
+        .route(
+            "/api/episodes/{id}/storyboard/image",
+            get(episodes::handle_episode_storyboard_image),
         )
         .route(
             "/api/episodes/{id}/stream",
@@ -304,11 +341,6 @@ pub(super) fn resolve_canonical(path: &Path) -> PathBuf {
     canonicalize_clean(path).unwrap_or_else(|_| resolve_path(path))
 }
 
-pub(super) fn media_cache_control(auth_enabled: bool, max_age: u32) -> String {
-    let scope = if auth_enabled { "private" } else { "public" };
-    format!("{scope}, max-age={max_age}")
-}
-
 pub(super) fn effective_default_quota(
     store: &NotflixStore,
     config_default: Option<u64>,
@@ -319,7 +351,7 @@ pub(super) fn effective_default_quota(
         .or_else(|| config_default.filter(|&q| q > 0)))
 }
 
-pub(super) fn json_no_store(status: StatusCode, payload: Value) -> Response {
+pub(super) fn json_no_store(status: StatusCode, payload: impl Serialize) -> Response {
     let mut resp = (status, Json(payload)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -328,13 +360,14 @@ pub(super) fn json_no_store(status: StatusCode, payload: Value) -> Response {
 
 pub(super) fn binary_response(
     status: StatusCode,
-    content_type: &'static str,
+    content_type: &str,
     cache_control: &str,
     body: Vec<u8>,
 ) -> Response {
     let mut resp = (status, body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    let ct = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp.headers_mut().insert(header::CONTENT_TYPE, ct);
     let cc = HeaderValue::from_str(cache_control)
         .unwrap_or_else(|_| HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(header::CACHE_CONTROL, cc);

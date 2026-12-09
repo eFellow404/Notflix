@@ -4,8 +4,10 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use notflix::media::{
-    find_or_generate_episode_thumbnail, find_show_poster, guess_image_mime,
-    is_browser_compatible_audio_codec, parse_ffprobe_audio_streams, AudioTrack,
+    compute_storyboard_layout, find_or_generate_episode_thumbnail, find_show_poster,
+    guess_image_mime, is_browser_compatible_audio_codec, load_cached_storyboard,
+    parse_ffprobe_audio_streams, AudioTrack, StoryboardMeta, STORYBOARD_TILE_HEIGHT,
+    STORYBOARD_TILE_WIDTH,
 };
 use notflix::subtitles::{discover_subtitles, load_subtitle_as_vtt, srt_to_vtt, SubtitleTrack};
 
@@ -345,4 +347,99 @@ fn find_or_generate_episode_thumbnail_returns_sidecar_and_cached_without_ffmpeg(
         find_or_generate_episode_thumbnail(&video2, &cache_dir, "ep_empty"),
         None
     );
+}
+
+#[test]
+fn compute_storyboard_layout_handles_invalid_short_standard_and_long_durations() {
+    for invalid in [0.0, 1.99, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(compute_storyboard_layout(invalid), None);
+    }
+
+    let short = compute_storyboard_layout(20.0).expect("20s duration should yield layout");
+    assert_eq!(short.width, STORYBOARD_TILE_WIDTH);
+    assert_eq!(short.height, STORYBOARD_TILE_HEIGHT);
+    assert_eq!(short.interval_sec, 2.0);
+    assert_eq!(short.frame_count, 11);
+    assert_eq!(short.cols, 10);
+    assert_eq!(short.rows, 2);
+    assert!(short.frame_count <= 150);
+    assert!((short.cols * short.rows) as usize >= short.frame_count);
+
+    let standard = compute_storyboard_layout(1320.0).expect("22m duration should yield layout");
+    assert_eq!(standard.interval_sec, 9.0);
+    assert_eq!(standard.frame_count, 147);
+    assert_eq!(standard.cols, 10);
+    assert_eq!(standard.rows, 15);
+    assert!(standard.frame_count <= 150);
+    assert!((standard.cols * standard.rows) as usize >= standard.frame_count);
+
+    let movie = compute_storyboard_layout(10800.0).expect("3h duration should yield layout");
+    assert_eq!(movie.interval_sec, 73.0);
+    assert_eq!(movie.frame_count, 148);
+    assert_eq!(movie.cols, 10);
+    assert_eq!(movie.rows, 15);
+    assert!(movie.frame_count <= 150);
+    assert!((movie.cols * movie.rows) as usize >= movie.frame_count);
+
+    let tiny = compute_storyboard_layout(2.0).expect("2s duration should yield layout");
+    assert_eq!(tiny.interval_sec, 2.0);
+    assert_eq!(tiny.frame_count, 2);
+    assert_eq!(tiny.cols, 2);
+    assert_eq!(tiny.rows, 1);
+}
+
+#[test]
+fn load_cached_storyboard_validates_jpeg_and_metadata() {
+    let dir = TempDir::new().unwrap();
+    let cache_dir = dir.path();
+    let sprites_dir = cache_dir.join("sprites");
+    fs::create_dir_all(&sprites_dir).unwrap();
+
+    // Missing files -> None
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    let jpg_path = sprites_dir.join("ep_01_test.jpg");
+    let json_path = sprites_dir.join("ep_01_test.json");
+    let valid_meta = StoryboardMeta {
+        width: STORYBOARD_TILE_WIDTH,
+        height: STORYBOARD_TILE_HEIGHT,
+        cols: 10,
+        rows: 2,
+        interval_sec: 2.0,
+        frame_count: 11,
+        duration_sec: 20.0,
+    };
+
+    // Valid JPEG header (>= 4 bytes) + valid JSON -> Some
+    fs::write(&jpg_path, b"\xFF\xD8\xFF\xE0fake-jpeg").unwrap();
+    fs::write(&json_path, serde_json::to_vec(&valid_meta).unwrap()).unwrap();
+    assert_eq!(
+        load_cached_storyboard(cache_dir, "ep/01:test"),
+        Some((jpg_path.clone(), valid_meta.clone()))
+    );
+
+    // Non-JPEG bytes -> None
+    fs::write(&jpg_path, b"PNG!not-a-jpeg").unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    // Too-short JPEG bytes (< 4 bytes) -> None
+    fs::write(&jpg_path, b"\xFF\xD8\xFF").unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    // Restore valid JPEG, write corrupt JSON -> None
+    fs::write(&jpg_path, b"\xFF\xD8\xFF\xE0fake-jpeg").unwrap();
+    fs::write(&json_path, b"{not valid json").unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    // Invalid metadata values (zero frame_count / interval_sec) -> None
+    let zero_frames_meta = StoryboardMeta {
+        frame_count: 0,
+        ..valid_meta
+    };
+    fs::write(&json_path, serde_json::to_vec(&zero_frames_meta).unwrap()).unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+
+    // Missing JSON -> None
+    fs::remove_file(&json_path).unwrap();
+    assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
 }

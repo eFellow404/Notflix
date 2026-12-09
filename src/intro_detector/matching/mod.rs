@@ -8,7 +8,7 @@ mod template;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::{EpisodeFingerprint, IntroSpan, MAX_INTRO_SEC, MIN_INTRO_SEC};
+use super::{percentile, round2, EpisodeFingerprint, IntroSpan, MAX_INTRO_SEC, MIN_INTRO_SEC};
 
 pub use consensus::{discover_intro_template, discover_intro_template_default};
 pub use template::match_episodes_against_template;
@@ -64,29 +64,6 @@ fn block_frames_for_step(step_sec: f64) -> usize {
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
-#[inline]
-fn round2(value: f64) -> f64 {
-    let rounded = (value * 100.0).round() / 100.0;
-    if rounded == 0.0 {
-        0.0
-    } else {
-        rounded
-    }
-}
-
-/// Compute the `q`-quantile in O(N) average time using `select_nth_unstable_by`
-/// (bit-for-bit identical to sorting with `f64::total_cmp`).
-fn percentile(samples: &mut [f64], q: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let clamped = q.clamp(0.0, 1.0);
-    let idx = (((samples.len() - 1) as f64) * clamped).round() as usize;
-    let idx = idx.min(samples.len() - 1);
-    let (_, nth, _) = samples.select_nth_unstable_by(idx, f64::total_cmp);
-    *nth
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

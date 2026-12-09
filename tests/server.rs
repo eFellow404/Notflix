@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 
-use common::{make_episode_vectors, rand_vec, Rng};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::Request;
@@ -15,6 +14,8 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 
+use notflix::intro_detector::IntroSpan;
+use notflix::media::StoryboardMeta;
 use notflix::server::{build_router, AppState};
 use notflix::storage::NotflixStore;
 
@@ -300,7 +301,7 @@ async fn test_full_api_flow_and_range_streaming() {
         Some("bytes */30")
     );
 
-    // 9. Intro detection endpoint (server pass -> requests client visual scan without ffmpeg/chapters)
+    // 9. Server-only intro detection endpoint & live intro-status endpoint
     let (status, det) = srv
         .req_json(
             "POST",
@@ -309,52 +310,17 @@ async fn test_full_api_flow_and_range_streaming() {
         )
         .await;
     assert_eq!(status, 200);
-    assert!(det.get("needs_client_visual_scan").is_some());
+    assert!(det.get("needs_client_visual_scan").is_none());
+    assert!(det["scanning"].is_boolean());
+    assert!(det["phase"].is_string());
 
-    // 10. Intro detection with client-supplied visual fingerprints
-    let mut rng = Rng::new(7);
-    let tmpl: Vec<Vec<f64>> = (0..20).map(|_| rand_vec(&mut rng, 36)).collect();
-    let ep1_vecs = make_episode_vectors(&mut rng, 80, 36, Some(&tmpl), 10, 0.0);
-    let ep2_vecs = make_episode_vectors(&mut rng, 80, 36, Some(&tmpl), 30, 0.0);
-
-    let (status, vis) = srv
-        .req_json(
-            "POST",
-            &format!("/api/shows/{show_id}/detect-intros"),
-            Some(json!({
-                "fingerprints": [
-                    { "episode_id": ep1_id, "step_sec": 1.5, "vectors": ep1_vecs },
-                    { "episode_id": ep2_id, "step_sec": 1.5, "vectors": ep2_vecs }
-                ],
-                "mark_scanned": true
-            })),
-        )
+    let (status, intro_st) = srv
+        .req_json("GET", &format!("/api/shows/{show_id}/intro-status"), None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(vis["method"], "visual");
-    assert_eq!(vis["detected_count"], 2);
-    let ep_by_id: HashMap<&str, &Value> = vis["linked_list"]["episodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| (e["id"].as_str().unwrap(), e))
-        .collect();
-    assert!(
-        (ep_by_id[ep1_id.as_str()]["intro_start_sec"]
-            .as_f64()
-            .unwrap()
-            - 15.0)
-            .abs()
-            <= 2.0
-    );
-    assert!(
-        (ep_by_id[ep2_id.as_str()]["intro_start_sec"]
-            .as_f64()
-            .unwrap()
-            - 45.0)
-            .abs()
-            <= 2.0
-    );
+    assert!(intro_st["scanning"].is_boolean());
+    assert!(intro_st["phase"].is_string());
+    assert!(intro_st.get("needs_client_visual_scan").is_none());
 
     // 11. Manual intro override & clear
     let (status, manual) = srv
@@ -605,47 +571,46 @@ async fn test_episode_tracks_subtitles_and_thumbnail_endpoints() {
     assert_eq!(status, 404);
 }
 
-#[tokio::test]
-async fn test_detect_intros_with_tail_fingerprints_saves_outro() {
-    let srv = TestServer::start().await;
-    let (show_id, ep_ids) = srv.create_show("Outro Show").await;
-    let (ep1_id, ep2_id) = (&ep_ids[0], &ep_ids[1]);
+fn ebml_vint_size(n: usize) -> Vec<u8> {
+    if n < 0x7f {
+        vec![0x80 | (n as u8)]
+    } else if n < 0x3fff {
+        (0x4000u16 | (n as u16)).to_be_bytes().to_vec()
+    } else {
+        (0x1000_0000u32 | (n as u32)).to_be_bytes().to_vec()
+    }
+}
 
-    let mut rng = Rng::new(42);
-    let shared_outro: Vec<Vec<f64>> = (0..22).map(|_| rand_vec(&mut rng, 36)).collect();
-    let tail1 = make_episode_vectors(&mut rng, 80, 36, Some(&shared_outro), 40, 0.0);
-    let tail2 = make_episode_vectors(&mut rng, 80, 36, Some(&shared_outro), 44, 0.0);
+fn ebml_elem(eid_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(eid_bytes.len() + 4 + payload.len());
+    out.extend_from_slice(eid_bytes);
+    out.extend_from_slice(&ebml_vint_size(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
 
-    let (status, det) = srv
-        .req_json(
-            "POST",
-            &format!("/api/shows/{show_id}/detect-intros"),
-            Some(json!({
-                "fingerprints": [],
-                "tail_fingerprints": [
-                    { "episode_id": ep1_id, "duration_sec": 1320.0, "step_sec": 1.5, "vectors": tail1 },
-                    { "episode_id": ep2_id, "duration_sec": 1320.0, "step_sec": 1.5, "vectors": tail2 }
-                ],
-                "mark_scanned": true
-            })),
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(det["outro_detected_count"], 2);
-    let ep_by_id: HashMap<&str, &Value> = det["linked_list"]["episodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| (e["id"].as_str().unwrap(), e))
-        .collect();
-    let outro1 = ep_by_id[ep1_id.as_str()]["outro_start_sec"]
-        .as_f64()
-        .expect("ep1 should have outro_start_sec");
-    let outro2 = ep_by_id[ep2_id.as_str()]["outro_start_sec"]
-        .as_f64()
-        .expect("ep2 should have outro_start_sec");
-    assert!(outro1 > 1200.0 && outro1 < 1320.0);
-    assert!(outro2 > 1200.0 && outro2 < 1320.0);
+fn build_minimal_mkv_with_chapters(chapters: &[(f64, f64, &str)]) -> Vec<u8> {
+    let mut atoms = Vec::new();
+    for &(start_s, end_s, title) in chapters {
+        let start_ns = (start_s * 1_000_000_000.0) as u64;
+        let end_ns = (end_s * 1_000_000_000.0) as u64;
+        let disp = ebml_elem(&[0x80], &ebml_elem(&[0x85], title.as_bytes()));
+        let mut body = Vec::new();
+        body.extend_from_slice(&ebml_elem(&[0x91], &start_ns.to_be_bytes()));
+        body.extend_from_slice(&ebml_elem(&[0x92], &end_ns.to_be_bytes()));
+        body.extend_from_slice(&disp);
+        atoms.extend_from_slice(&ebml_elem(&[0xb6], &body));
+    }
+    let edition = ebml_elem(&[0x45, 0xb9], &atoms);
+    let chapters_el = ebml_elem(&[0x10, 0x43, 0xa7, 0x70], &edition);
+    let ebml_header = ebml_elem(
+        &[0x1a, 0x45, 0xdf, 0xa3],
+        &ebml_elem(&[0x42, 0x82], b"matroska"),
+    );
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &chapters_el);
+    let mut out = ebml_header;
+    out.extend_from_slice(&segment);
+    out
 }
 
 #[tokio::test]
@@ -682,27 +647,29 @@ async fn test_library_export_and_import_roundtrip() {
         .await;
     assert_eq!(status, 200);
 
-    let mut rng = Rng::new(99);
-    let shared_outro: Vec<Vec<f64>> = (0..22).map(|_| rand_vec(&mut rng, 36)).collect();
-    let tail1 = make_episode_vectors(&mut rng, 80, 36, Some(&shared_outro), 42, 0.0);
-    let tail2 = make_episode_vectors(&mut rng, 80, 36, Some(&shared_outro), 42, 0.0);
-    let (status, det) = srv
-        .req_json(
-            "POST",
-            &format!("/api/shows/{show_id}/detect-intros"),
-            Some(json!({
-                "fingerprints": [],
-                "tail_fingerprints": [
-                    { "episode_id": ep1_id, "duration_sec": 1320.0, "step_sec": 1.5, "vectors": tail1 },
-                    { "episode_id": ep2_id, "duration_sec": 1320.0, "step_sec": 1.5, "vectors": tail2 }
-                ]
-            })),
-        )
-        .await;
-    assert_eq!(status, 200);
-    assert_eq!(det["outro_detected_count"], 2);
-    let expected_outro = det["linked_list"]["episodes"][0]["outro_start_sec"]
-        .as_f64()
+    let expected_outro = 1235.0;
+    let mut outros = HashMap::new();
+    outros.insert(
+        ep1_id.clone(),
+        IntroSpan {
+            start_sec: expected_outro,
+            end_sec: 1320.0,
+            confidence: 0.96,
+            source: "chapter".to_string(),
+        },
+    );
+    outros.insert(
+        ep2_id.clone(),
+        IntroSpan {
+            start_sec: expected_outro,
+            end_sec: 1320.0,
+            confidence: 0.96,
+            source: "chapter".to_string(),
+        },
+    );
+    srv.state
+        .store
+        .save_show_outros(&show_id, &outros, false)
         .unwrap();
 
     // Export watch history
@@ -754,162 +721,203 @@ async fn test_library_export_and_import_roundtrip() {
 }
 
 #[tokio::test]
-async fn test_detect_intros_two_phase_template_extrapolation() {
+async fn test_server_only_chapter_intro_and_outro_detection_and_status() {
     let srv = TestServer::start().await;
-    fs::write(
-        srv.show_dir.join("S01E03.mp4"),
-        b"THIRD-EPISODE-BYTES-1111111111",
-    )
-    .unwrap();
-    fs::write(
-        srv.show_dir.join("S01E04.mp4"),
-        b"FOURTH-EPISODE-BYTES-222222222",
-    )
-    .unwrap();
+    let chapter_dir = srv.base_dir.join("ChapterShow");
+    fs::create_dir_all(&chapter_dir).unwrap();
 
-    let (show_id, ep_ids) = srv.create_show("Two-Phase Intro Show").await;
-    assert_eq!(ep_ids.len(), 4);
-    let (ep1_id, ep2_id, ep3_id, ep4_id) = (&ep_ids[0], &ep_ids[1], &ep_ids[2], &ep_ids[3]);
+    let ep1_bytes = build_minimal_mkv_with_chapters(&[
+        (0.0, 25.0, "Cold Open"),
+        (25.0, 88.0, "Opening Credits"),
+        (88.0, 1120.0, "Main"),
+        (1120.0, 1200.0, "End Credits"),
+    ]);
+    let ep2_bytes = build_minimal_mkv_with_chapters(&[
+        (0.0, 15.0, "Cold Open"),
+        (15.0, 78.0, "Opening Credits"),
+        (78.0, 1130.0, "Main"),
+        (1130.0, 1200.0, "End Credits"),
+    ]);
+    fs::write(chapter_dir.join("S01E01.mkv"), ep1_bytes).unwrap();
+    fs::write(chapter_dir.join("S01E02.mkv"), ep2_bytes).unwrap();
 
-    let mut rng = Rng::new(2027);
-    let dim = 84usize;
-
-    // Shared 30s intro at 1.0s step
-    let shared_intro: Vec<Vec<f64>> = (0..30).map(|_| rand_vec(&mut rng, dim)).collect();
-    let ep1_vecs = make_episode_vectors(&mut rng, 120, dim, Some(&shared_intro), 15, 4.0);
-    let ep2_vecs = make_episode_vectors(&mut rng, 120, dim, Some(&shared_intro), 45, 4.0);
-
-    // Phase 1: Discover template from reference episodes Ep1 (15..45s) & Ep2 (45..75s)
-    let (status, phase1) = srv
+    let (status, created) = srv
         .req_json(
             "POST",
-            &format!("/api/shows/{show_id}/detect-intros"),
+            "/api/shows",
             Some(json!({
-                "fingerprints": [
-                    { "episode_id": ep1_id, "step_sec": 1.0, "duration_sec": 1320.0, "vectors": ep1_vecs },
-                    { "episode_id": ep2_id, "step_sec": 1.0, "duration_sec": 1320.0, "vectors": ep2_vecs }
-                ],
-                "mark_scanned": false
+                "folder_path": chapter_dir.to_string_lossy(),
+                "name": "Chapter Show"
             })),
         )
         .await;
-    assert_eq!(status, 200);
-    assert_eq!(phase1["detected_count"], 2);
-    assert!(
-        phase1["intro_template"].is_object(),
-        "Phase 1 should return an intro_template object, got: {}",
-        phase1["intro_template"]
-    );
-    let template_vectors = phase1["intro_template"]["vectors"]
-        .as_array()
-        .expect("intro_template.vectors must be an array");
-    assert!(
-        !template_vectors.is_empty(),
-        "intro_template.vectors should be non-empty"
-    );
-    let intro_template = phase1["intro_template"].clone();
+    assert_eq!(status, 201);
+    let show_id = created["show"]["id"].as_str().unwrap().to_string();
+    let eps = created["linked_list"]["episodes"].as_array().unwrap();
+    assert_eq!(eps.len(), 2);
+    let ep1_id = eps[0]["id"].as_str().unwrap().to_string();
+    let ep2_id = eps[1]["id"].as_str().unwrap().to_string();
 
-    // Phase 2: Extrapolate template to windowed Ep3 (offset_sec=110.0, intro at 120..150s)
-    // and full-scan pilot Ep4 (offset_sec=0.0, no intro).
-    let ep3_window = make_episode_vectors(&mut rng, 50, dim, Some(&shared_intro), 10, 4.0);
-    let ep4_vecs = make_episode_vectors(&mut rng, 120, dim, None, 0, 0.0);
-
-    let (status, phase2) = srv
+    let (status, det) = srv
         .req_json(
             "POST",
             &format!("/api/shows/{show_id}/detect-intros"),
-            Some(json!({
-                "intro_template": intro_template,
-                "fingerprints": [
-                    {
-                        "episode_id": ep3_id,
-                        "step_sec": 1.0,
-                        "offset_sec": 110.0,
-                        "duration_sec": 1320.0,
-                        "vectors": ep3_window
-                    },
-                    {
-                        "episode_id": ep4_id,
-                        "step_sec": 1.0,
-                        "offset_sec": 0.0,
-                        "duration_sec": 1320.0,
-                        "vectors": ep4_vecs
-                    }
-                ],
-                "mark_scanned": true
-            })),
+            Some(json!({})),
         )
         .await;
     assert_eq!(status, 200);
-    assert_eq!(phase2["detected_count"], 1);
+    assert_eq!(det["scanning"], false);
+    assert_eq!(det["method"], "chapters");
+    assert_eq!(det["detected_count"], 2);
+    assert_eq!(det["outro_detected_count"], 2);
+    assert!(det.get("needs_client_visual_scan").is_none());
 
-    // Fetch persisted show state to verify Ep3 detected, Ep4 null, and Ep1/Ep2 intact
-    let (status, persisted) = srv
-        .req_json("GET", &format!("/api/shows/{show_id}"), None)
-        .await;
-    assert_eq!(status, 200);
-    let ep_by_id: HashMap<&str, &Value> = persisted["linked_list"]["episodes"]
+    let ep_by_id: HashMap<&str, &Value> = det["linked_list"]["episodes"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| (e["id"].as_str().unwrap(), e))
         .collect();
-
-    let ep3 = ep_by_id[ep3_id.as_str()];
-    let ep3_start = ep3["intro_start_sec"]
-        .as_f64()
-        .expect("ep3 should have persisted intro_start_sec");
-    let ep3_end = ep3["intro_end_sec"]
-        .as_f64()
-        .expect("ep3 should have persisted intro_end_sec");
     assert!(
-        (ep3_start - 120.0).abs() <= 2.0,
-        "ep3 intro_start_sec expected ~120.0, got {ep3_start:.2}"
+        (ep_by_id[ep1_id.as_str()]["intro_start_sec"]
+            .as_f64()
+            .unwrap()
+            - 25.0)
+            .abs()
+            < 1e-6
+    );
+    assert!((ep_by_id[ep1_id.as_str()]["intro_end_sec"].as_f64().unwrap() - 88.0).abs() < 1e-6);
+    assert!(
+        (ep_by_id[ep1_id.as_str()]["outro_start_sec"]
+            .as_f64()
+            .unwrap()
+            - 1120.0)
+            .abs()
+            < 1e-6
     );
     assert!(
-        (ep3_end - 150.0).abs() <= 2.0,
-        "ep3 intro_end_sec expected ~150.0, got {ep3_end:.2}"
+        (ep_by_id[ep2_id.as_str()]["intro_start_sec"]
+            .as_f64()
+            .unwrap()
+            - 15.0)
+            .abs()
+            < 1e-6
     );
-
-    let ep4 = ep_by_id[ep4_id.as_str()];
+    assert!((ep_by_id[ep2_id.as_str()]["intro_end_sec"].as_f64().unwrap() - 78.0).abs() < 1e-6);
     assert!(
-        ep4["intro_start_sec"].is_null(),
-        "pilot ep4 should not have intro_start_sec"
-    );
-    assert!(
-        ep4["intro_end_sec"].is_null(),
-        "pilot ep4 should not have intro_end_sec"
-    );
-
-    let ep1 = ep_by_id[ep1_id.as_str()];
-    let ep1_start = ep1["intro_start_sec"]
-        .as_f64()
-        .expect("ep1 should retain Phase 1 intro_start_sec");
-    let ep1_end = ep1["intro_end_sec"]
-        .as_f64()
-        .expect("ep1 should retain Phase 1 intro_end_sec");
-    assert!(
-        (ep1_start - 15.0).abs() <= 2.0,
-        "ep1 intro_start_sec expected ~15.0, got {ep1_start:.2}"
-    );
-    assert!(
-        (ep1_end - 45.0).abs() <= 2.0,
-        "ep1 intro_end_sec expected ~45.0, got {ep1_end:.2}"
+        (ep_by_id[ep2_id.as_str()]["outro_start_sec"]
+            .as_f64()
+            .unwrap()
+            - 1130.0)
+            .abs()
+            < 1e-6
     );
 
-    let ep2 = ep_by_id[ep2_id.as_str()];
-    let ep2_start = ep2["intro_start_sec"]
-        .as_f64()
-        .expect("ep2 should retain Phase 1 intro_start_sec");
-    let ep2_end = ep2["intro_end_sec"]
-        .as_f64()
-        .expect("ep2 should retain Phase 1 intro_end_sec");
-    assert!(
-        (ep2_start - 45.0).abs() <= 2.0,
-        "ep2 intro_start_sec expected ~45.0, got {ep2_start:.2}"
+    let (status, intro_st) = srv
+        .req_json("GET", &format!("/api/shows/{show_id}/intro-status"), None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(intro_st["scanning"], false);
+    assert_eq!(intro_st["detected_count"], 2);
+    assert_eq!(intro_st["outro_detected_count"], 2);
+    assert_eq!(intro_st["method"], "chapters");
+}
+
+#[tokio::test]
+async fn test_episode_preview_and_storyboard_endpoints() {
+    let srv = TestServer::start().await;
+    let (_show_id, ep_ids) = srv.create_show("Preview Show").await;
+    let ep_id = &ep_ids[0];
+
+    // Invalid preview timestamp -> 400
+    let (status, _) = srv
+        .req_json("GET", &format!("/api/episodes/{ep_id}/preview?t=-5"), None)
+        .await;
+    assert_eq!(status, 400);
+
+    // Nonexistent episode -> 404
+    let (status, _) = srv
+        .req_json("GET", "/api/episodes/nonexistent/preview?t=10", None)
+        .await;
+    assert_eq!(status, 404);
+
+    // Storyboard status before cache exists -> 200 JSON with boolean ready & generating
+    let (status, sb) = srv
+        .req_json("GET", &format!("/api/episodes/{ep_id}/storyboard"), None)
+        .await;
+    assert_eq!(status, 200);
+    assert!(sb["ready"].is_boolean());
+    assert!(sb["generating"].is_boolean());
+    assert_eq!(sb["ready"], false);
+
+    // Storyboard image before cache exists -> 404
+    let (status, _, _) = srv
+        .raw_request(
+            "GET",
+            &format!("/api/episodes/{ep_id}/storyboard/image"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+
+    // Pre-populate cached sprite JPEG and metadata JSON
+    let safe_id: String = ep_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sprites_dir = srv.state.store.db_dir().join("thumbs").join("sprites");
+    fs::create_dir_all(&sprites_dir).unwrap();
+    let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+    let meta = StoryboardMeta {
+        width: 160,
+        height: 90,
+        cols: 10,
+        rows: 2,
+        interval_sec: 10.0,
+        frame_count: 12,
+        duration_sec: 120.0,
+    };
+    fs::write(sprites_dir.join(format!("{safe_id}.jpg")), &fake_jpeg).unwrap();
+    fs::write(
+        sprites_dir.join(format!("{safe_id}.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+
+    // Cached storyboard metadata endpoint
+    let (status, sb_ready) = srv
+        .req_json("GET", &format!("/api/episodes/{ep_id}/storyboard"), None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(sb_ready["ready"], true);
+    assert_eq!(sb_ready["generating"], false);
+    assert_eq!(sb_ready["width"], 160);
+    assert_eq!(sb_ready["height"], 90);
+    assert_eq!(
+        sb_ready["image_url"],
+        format!("/api/episodes/{ep_id}/storyboard/image")
     );
-    assert!(
-        (ep2_end - 75.0).abs() <= 2.0,
-        "ep2 intro_end_sec expected ~75.0, got {ep2_end:.2}"
+
+    // Cached storyboard image endpoint
+    let (status, headers, img_bytes) = srv
+        .raw_request(
+            "GET",
+            &format!("/api/episodes/{ep_id}/storyboard/image"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/jpeg")
     );
+    assert_eq!(img_bytes, fake_jpeg);
 }

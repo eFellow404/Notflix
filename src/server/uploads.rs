@@ -476,14 +476,20 @@ fn validate_chunk_size(size: u64, max_remaining: u64) -> Result<()> {
 }
 
 fn rescan_uploaded_show(
-    store: &NotflixStore,
+    state: &AppState,
     show_id: &str,
     scope: &UserScope,
 ) -> Result<(Option<ShowSummary>, LinkedListJson)> {
-    let (_, ll, _) = store
+    let (_, ll, _) = state
+        .store
         .rescan_show_for(show_id, false, scope)?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-    let summary = store.get_show_summary_for(show_id, scope)?;
+    let summary = state.store.get_show_summary_for(show_id, scope)?;
+    if let Some(ref sum) = summary {
+        if sum.show.media_type != "movie" && ll.len() >= 2 {
+            super::intros::enqueue_background_scan(state, sum.show.id.clone(), false);
+        }
+    }
     Ok((summary, ll.to_json()))
 }
 
@@ -522,6 +528,11 @@ fn index_uploaded_batch(
     )?;
     state.upload_batches.remove(user_id, batch_id);
     let summary = state.store.get_show_summary_for(&show.id, scope)?;
+    if let Some(ref sum) = summary {
+        if sum.show.media_type != "movie" && ll.len() >= 2 {
+            super::intros::enqueue_background_scan(state, sum.show.id.clone(), false);
+        }
+    }
     Ok((summary, ll.to_json()))
 }
 
@@ -829,7 +840,7 @@ pub(super) async fn handle_upload_complete(
             }
 
             let (summary, linked_list) = if let Some(ref sid) = session.target_show_id {
-                rescan_uploaded_show(&st.store, sid, &auth.scope)?
+                rescan_uploaded_show(st, sid, &auth.scope)?
             } else {
                 index_uploaded_batch(
                     st,
@@ -874,7 +885,7 @@ pub(super) async fn handle_upload_finalize(
     let payload = state
         .blocking(move |st| {
             if let Some(ref sid) = target_show_id {
-                let (summary, linked_list) = rescan_uploaded_show(&st.store, sid, &auth.scope)?;
+                let (summary, linked_list) = rescan_uploaded_show(st, sid, &auth.scope)?;
                 return Ok(json!({ "show": summary, "linked_list": linked_list }));
             }
 

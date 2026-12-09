@@ -13,9 +13,13 @@ use notflix::chapters as chapters_mod;
 use notflix::intro_detector::{
     self as detector_mod, build_fingerprint, detect_intro_from_chapters,
     detect_outro_from_chapters, detect_show_intros_server, detect_show_outros_server,
-    discover_intro_template_default, extract_audio_fingerprint_from_pcm, extract_mkv_chapters,
-    extract_mp4_chapters, find_shared_intros_default, find_shared_outros, is_outro_chapter_title,
-    match_episodes_against_template, ChapterMarker,
+    detect_show_server, discover_intro_template_default, extract_audio_analysis_from_pcm,
+    extract_audio_fingerprint_from_pcm, extract_mkv_chapters, extract_mp4_chapters,
+    extract_visual_fingerprint_from_rgb24, find_shared_intros_default, find_shared_outros,
+    guard_span_with_subtitles, is_outro_chapter_title, match_episodes_against_template,
+    parse_vtt_cues, refine_span_with_episode_subtitles, snap_span_to_silence, ChapterMarker,
+    IntroSpan, ServerEpisodeInput, DEFAULT_AUDIO_STEP_SEC, HIGH_RES_AUDIO_SAMPLE_RATE,
+    VISUAL_FRAME_BYTES, VISUAL_HEIGHT, VISUAL_WIDTH,
 };
 use notflix::media::{guess_video_mime, parse_range_header, stream_video_file};
 
@@ -257,7 +261,7 @@ fn mkv_and_mp4_chapter_extraction_and_server_detection() {
     assert!((mp4_span.start_sec - 42.0).abs() < 1e-6);
     assert!((mp4_span.end_sec - 102.0).abs() < 1e-6);
 
-    let (detected, method, needs_visual) = detect_show_intros_server(
+    let (detected, method) = detect_show_intros_server(
         &[
             ("ep1".to_string(), mkv_path, 1200.0),
             ("ep2".to_string(), mp4_path, 1200.0),
@@ -265,7 +269,6 @@ fn mkv_and_mp4_chapter_extraction_and_server_detection() {
         false,
     );
     assert_eq!(method, "chapters");
-    assert!(!needs_visual);
     let keys: HashSet<&str> = detected.keys().map(|k| k.as_str()).collect();
     assert_eq!(keys, HashSet::from(["ep1", "ep2"]));
 }
@@ -1195,4 +1198,325 @@ fn subsecond_phase_shift_aligns_cleanly_without_boundary_bleed() {
             span.end_sec
         );
     }
+}
+
+#[test]
+fn high_res_audio_analysis_emits_spectral_plus_chroma_and_rms_envelope() {
+    let sr = HIGH_RES_AUDIO_SAMPLE_RATE;
+    assert_eq!(sr, 8000);
+    let step = DEFAULT_AUDIO_STEP_SEC;
+    let mut rng = Rng::new(8080);
+
+    let mut ep1_pcm = synth_speech_like_pcm(&mut rng, 130, sr);
+    let mut ep2_pcm = synth_speech_like_pcm(&mut rng, 130, sr);
+    let mut ep3_pcm = synth_speech_like_pcm(&mut rng, 130, sr);
+    let theme = synth_theme_song_pcm(32, sr);
+
+    ep1_pcm[18 * sr..50 * sr].copy_from_slice(&theme);
+    ep2_pcm[42 * sr..74 * sr].copy_from_slice(&theme);
+    ep3_pcm[65 * sr..97 * sr].copy_from_slice(&theme);
+
+    let a1 = extract_audio_analysis_from_pcm(&ep1_pcm, sr, "ep1", step).expect("a1");
+    let a2 = extract_audio_analysis_from_pcm(&ep2_pcm, sr, "ep2", step).expect("a2");
+    let a3 = extract_audio_analysis_from_pcm(&ep3_pcm, sr, "ep3", step).expect("a3");
+
+    assert_eq!(a1.fingerprint.vectors[0].len(), 36);
+    assert!((a1.rms_step_sec - 0.1).abs() < 1e-9);
+    assert_eq!(a1.rms_envelope.len(), 130 * 10);
+
+    // 4 kHz compatibility helper continues to emit 24-dim vectors
+    let compat_4k = extract_audio_fingerprint_from_pcm(&ep1_pcm[..4000 * 60], "compat", 1.0)
+        .expect("compat 4k");
+    assert_eq!(compat_4k.vectors[0].len(), 24);
+
+    let detected = find_shared_intros_default(&[a1.fingerprint, a2.fingerprint, a3.fingerprint]);
+    assert_eq!(detected.len(), 3);
+    for (id, expected_start) in [("ep1", 18.0), ("ep2", 42.0), ("ep3", 65.0)] {
+        let span = &detected[id];
+        assert!(
+            (span.start_sec - expected_start).abs() <= 1.5,
+            "{id}: expected start ~{expected_start}s, got {:.2}s",
+            span.start_sec
+        );
+        assert!(
+            (span.end_sec - (expected_start + 32.0)).abs() <= 1.5,
+            "{id}: expected end ~{}s, got {:.2}s",
+            expected_start + 32.0,
+            span.end_sec
+        );
+    }
+}
+
+fn synth_rgb24_frame(rng: &mut Rng) -> Vec<u8> {
+    let mut frame = vec![0u8; VISUAL_FRAME_BYTES];
+    for px in 0..(VISUAL_WIDTH * VISUAL_HEIGHT) {
+        let r = rng.uniform(0.0, 255.0) as u8;
+        let g = rng.uniform(0.0, 255.0) as u8;
+        let b = rng.uniform(0.0, 255.0) as u8;
+        frame[px * 3] = r;
+        frame[px * 3 + 1] = g;
+        frame[px * 3 + 2] = b;
+    }
+    frame
+}
+
+fn append_rgb24_clip(dst: &mut Vec<u8>, rng: &mut Rng, count: usize) {
+    for _ in 0..count {
+        dst.extend_from_slice(&synth_rgb24_frame(rng));
+    }
+}
+
+#[test]
+fn visual_rgb24_fingerprinting_extracts_72_dims_flags_black_and_matches_shared_intro() {
+    let mut rng = Rng::new(5150);
+    let step = 1.0;
+
+    // Shared 28-second visual intro sequence
+    let mut intro_rgb = Vec::with_capacity(28 * VISUAL_FRAME_BYTES);
+    append_rgb24_clip(&mut intro_rgb, &mut rng, 28);
+
+    let make_episode_rgb = |rng: &mut Rng, intro_at: usize, total: usize| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(total * VISUAL_FRAME_BYTES);
+        append_rgb24_clip(&mut buf, rng, intro_at.saturating_sub(2));
+        // Insert 2 flat black frames right before the intro
+        buf.extend(std::iter::repeat_n(0u8, 2 * VISUAL_FRAME_BYTES));
+        buf.extend_from_slice(&intro_rgb);
+        append_rgb24_clip(&mut buf, rng, total - intro_at - 28);
+        buf
+    };
+
+    let ep1_rgb = make_episode_rgb(&mut rng, 12, 100);
+    let ep2_rgb = make_episode_rgb(&mut rng, 34, 100);
+    let ep3_rgb = make_episode_rgb(&mut rng, 50, 100);
+
+    let fp1 = extract_visual_fingerprint_from_rgb24(&ep1_rgb, "ep1", step, 600.0, 0.0)
+        .expect("visual fp1");
+    let fp2 = extract_visual_fingerprint_from_rgb24(&ep2_rgb, "ep2", step, 600.0, 0.0)
+        .expect("visual fp2");
+    let fp3 = extract_visual_fingerprint_from_rgb24(&ep3_rgb, "ep3", step, 600.0, 0.0)
+        .expect("visual fp3");
+
+    assert_eq!(fp1.vectors.len(), 100);
+    assert_eq!(fp1.vectors[0].len(), 72);
+    assert_eq!(fp1.source, "visual");
+    assert!(fp1.flat_flags[10]);
+    assert!(fp1.flat_flags[11]);
+    assert!(!fp1.flat_flags[12]);
+
+    let detected = find_shared_intros_default(&[fp1, fp2, fp3]);
+    assert_eq!(detected.len(), 3);
+    for (id, expected_start) in [("ep1", 12.0), ("ep2", 34.0), ("ep3", 50.0)] {
+        let span = &detected[id];
+        assert!(
+            (span.start_sec - expected_start).abs() <= 1.5,
+            "{id}: expected visual start ~{expected_start}s, got {:.2}s",
+            span.start_sec
+        );
+        assert!(
+            (span.end_sec - (expected_start + 28.0)).abs() <= 1.5,
+            "{id}: expected visual end ~{}s, got {:.2}s",
+            expected_start + 28.0,
+            span.end_sec
+        );
+    }
+}
+
+#[test]
+fn silence_snapping_aligns_boundaries_and_preserves_minimum_duration() {
+    let mut rms = vec![2800.0_f64; 800]; // 80s at 0.1s resolution
+                                         // Silence dip [20.0s, 20.4s) right before theme rise at 20.4s
+    for s in &mut rms[200..204] {
+        *s = 30.0;
+    }
+    // Theme active region [20.4s, 52.0s)
+    for s in &mut rms[204..520] {
+        *s = 5000.0;
+    }
+    // Silence dip [52.0s, 52.4s) right after theme ends
+    for s in &mut rms[520..524] {
+        *s = 25.0;
+    }
+
+    let raw = IntroSpan {
+        start_sec: 19.6,
+        end_sec: 52.8,
+        confidence: 0.90,
+        source: "audio".to_string(),
+    };
+    let snapped = snap_span_to_silence(&raw, &rms, 0.1);
+    assert!(
+        (snapped.start_sec - 20.4).abs() < 1e-6,
+        "expected snapped start 20.4, got {}",
+        snapped.start_sec
+    );
+    assert!(
+        (snapped.end_sec - 52.0).abs() < 1e-6,
+        "expected snapped end 52.0, got {}",
+        snapped.end_sec
+    );
+
+    // Low-energy envelope returns unmodified span
+    let quiet = vec![5.0_f64; 800];
+    assert_eq!(snap_span_to_silence(&raw, &quiet, 0.1), raw);
+}
+
+#[test]
+fn subtitle_guard_ignores_music_cues_and_protects_dialogue() {
+    let vtt = "\
+WEBVTT
+
+00:00:18.500 --> 00:00:20.600
+Wait, did you hear that?
+
+00:00:22.000 --> 00:00:35.000
+♪ Opening theme song lyrics ♪
+
+00:00:40.000 --> 00:00:48.000
+[Music playing]
+
+00:00:49.000 --> 00:00:52.000
+Let's get back inside.
+";
+
+    let cues = parse_vtt_cues(vtt);
+    assert_eq!(cues.len(), 4);
+    assert!(!cues[0].is_music);
+    assert!(cues[1].is_music);
+    assert!(cues[2].is_music);
+    assert!(!cues[3].is_music);
+
+    let raw = IntroSpan {
+        start_sec: 20.0,
+        end_sec: 50.0,
+        confidence: 0.91,
+        source: "audio".to_string(),
+    };
+    let guarded = guard_span_with_subtitles(&raw, &cues);
+    assert!(
+        (guarded.start_sec - 20.7).abs() < 1e-6,
+        "expected start nudged past dialogue to 20.7, got {}",
+        guarded.start_sec
+    );
+    assert!(
+        (guarded.end_sec - 48.85).abs() < 1e-6,
+        "expected end clamped before dialogue to 48.85, got {}",
+        guarded.end_sec
+    );
+
+    // End-to-end sidecar SRT discovery + refinement
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let video_path = tmp.path().join("Show.S01E01.mkv");
+    fs::write(&video_path, b"dummy").expect("write video");
+    let srt_path = tmp.path().join("Show.S01E01.en.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:19,000 --> 00:00:20,900\nPreviously...\n\n2\n00:00:48,800 --> 00:00:51,500\nWe're here.\n",
+    )
+    .expect("write srt");
+
+    let refined = refine_span_with_episode_subtitles(&raw, &video_path);
+    assert!((refined.start_sec - 21.0).abs() < 1e-6);
+    assert!((refined.end_sec - 48.65).abs() < 1e-6);
+}
+
+#[test]
+fn per_season_detection_handles_different_themes_per_season() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+
+    let s1_e1 = base.join("S01E01.mkv");
+    let s1_e2 = base.join("S01E02.mkv");
+    let s2_e1 = base.join("S02E01.mkv");
+    let s2_e2 = base.join("S02E02.mp4");
+
+    // Season 1: 63s intro at 25..88, outro at 1115..1200
+    for path in [&s1_e1, &s1_e2] {
+        fs::write(
+            path,
+            build_minimal_mkv_with_chapters(&[
+                (0.0, 25.0, "Cold Open"),
+                (25.0, 88.0, "Opening Credits"),
+                (88.0, 1115.0, "Episode"),
+                (1115.0, 1200.0, "End Credits"),
+            ]),
+        )
+        .expect("write s1 mkv");
+    }
+
+    // Season 2: different 45s intro at 45..90, outro at 1140..1200
+    fs::write(
+        &s2_e1,
+        build_minimal_mkv_with_chapters(&[
+            (0.0, 45.0, "Cold Open"),
+            (45.0, 90.0, "Opening Credits"),
+            (90.0, 1140.0, "Episode"),
+            (1140.0, 1200.0, "End Credits"),
+        ]),
+    )
+    .expect("write s2 mkv");
+    fs::write(
+        &s2_e2,
+        build_minimal_mp4_with_chpl(&[
+            (0.0, "Teaser"),
+            (45.0, "Intro"),
+            (90.0, "Main Episode"),
+            (1140.0, "Credits"),
+        ]),
+    )
+    .expect("write s2 mp4");
+
+    let inputs = vec![
+        ServerEpisodeInput {
+            id: "s1e1".to_string(),
+            path: s1_e1,
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+        ServerEpisodeInput {
+            id: "s1e2".to_string(),
+            path: s1_e2,
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+        ServerEpisodeInput {
+            id: "s2e1".to_string(),
+            path: s2_e1,
+            duration_sec: 1200.0,
+            season: Some(2),
+        },
+        ServerEpisodeInput {
+            id: "s2e2".to_string(),
+            path: s2_e2,
+            duration_sec: 1200.0,
+            season: Some(2),
+        },
+    ];
+
+    let mut progress_events = Vec::new();
+    let report = detect_show_server(&inputs, false, 2, |p| progress_events.push(p));
+
+    assert_eq!(report.method, "chapters");
+    assert_eq!(report.intros.len(), 4);
+    assert_eq!(report.outros.len(), 4);
+    assert!(!progress_events.is_empty());
+
+    assert!((report.intros["s1e1"].start_sec - 25.0).abs() < 1e-6);
+    assert!((report.intros["s1e1"].end_sec - 88.0).abs() < 1e-6);
+    assert!((report.intros["s2e1"].start_sec - 45.0).abs() < 1e-6);
+    assert!((report.intros["s2e1"].end_sec - 90.0).abs() < 1e-6);
+    assert!((report.intros["s2e2"].start_sec - 45.0).abs() < 1e-6);
+    assert!((report.intros["s2e2"].end_sec - 90.0).abs() < 1e-6);
+    assert!((report.outros["s1e2"].start_sec - 1115.0).abs() < 1e-6);
+    assert!((report.outros["s2e2"].start_sec - 1140.0).abs() < 1e-6);
+
+    // Single episode without chapters reports insufficient_episodes
+    let single = vec![ServerEpisodeInput {
+        id: "only".to_string(),
+        path: base.join("missing.mkv"),
+        duration_sec: 1200.0,
+        season: Some(1),
+    }];
+    let single_report = detect_show_server(&single, false, 1, |_| {});
+    assert_eq!(single_report.method, "insufficient_episodes");
+    assert!(single_report.intros.is_empty());
 }

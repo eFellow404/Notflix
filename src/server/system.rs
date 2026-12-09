@@ -28,10 +28,7 @@ struct UpdateOpReq {
 
 fn cache_and_respond(state: &AppState, res: UpdateResult) -> Response {
     *lock_unpoisoned(&state.last_update_result) = Some(res.clone());
-    json_no_store(
-        StatusCode::OK,
-        serde_json::to_value(res).unwrap_or_default(),
-    )
+    json_no_store(StatusCode::OK, res)
 }
 
 async fn run_update_op<F>(state: &AppState, body: &Bytes, op: F) -> Result<Response>
@@ -83,20 +80,16 @@ pub(super) async fn handle_update_status(
     _admin: AdminScope,
 ) -> Result<Response> {
     let cached = lock_unpoisoned(&state.last_update_result).clone();
-    let payload = match cached {
-        Some(r) => serde_json::to_value(r).unwrap_or_default(),
+    match cached {
+        Some(r) => Ok(json_no_store(StatusCode::OK, r)),
         None => {
             let repo_dir = state.current_repo_dir();
             let allow_fallback = state.allow_release_fallback();
-            run_blocking(move || {
-                serde_json::to_value(get_update_mode_info(&repo_dir, allow_fallback))
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default()
+            let info =
+                run_blocking(move || get_update_mode_info(&repo_dir, allow_fallback)).await?;
+            Ok(json_no_store(StatusCode::OK, info))
         }
-    };
-    Ok(json_no_store(StatusCode::OK, payload))
+    }
 }
 
 pub(super) async fn handle_update_check(

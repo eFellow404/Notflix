@@ -1,98 +1,216 @@
-//! Intro and outro/credits detection HTTP endpoint.
+//! Server-only intro and outro/credits detection HTTP endpoints and background job manager.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::error::{NotflixError, Result};
+use crate::ffmpeg_bin::{resolve_ffmpeg, FfmpegManager};
 use crate::intro_detector::{
-    build_fingerprint, detect_show_intros_server, detect_show_outros_server,
-    discover_intro_template_default, find_shared_outros, match_episodes_against_template,
-    EpisodeFingerprint, IntroSpan, IntroTemplate,
+    detect_chapters_server, detect_show_server_with_chapters, ChapterScanResult, IntroSpan,
+    ServerEpisodeInput,
 };
-use crate::linked_list::EpisodeLinkedList;
+use crate::linked_list::{EpisodeLinkedList, LinkedListJson};
+use crate::storage::{ShowRecord, UserScope};
 
 use super::auth::AuthScope;
-use super::{deserialize_opt_lenient_string, json_no_store, parse_json, AppState};
+use super::{json_no_store, lock_unpoisoned, parse_json, run_blocking, AppState};
 
-const MIN_TEMPLATE_STEP_SEC: f64 = 0.25;
+const FFMPEG_WAIT_MAX_SECS: u32 = 180;
 
-type EpisodeSpec = (String, PathBuf, f64);
+/// Live progress and outcome snapshot for a show's server-side intro/outro detection job.
+#[derive(Debug, Clone, Serialize)]
+pub struct IntroJobStatus {
+    pub show_id: String,
+    pub scanning: bool,
+    pub phase: String,
+    pub completed: usize,
+    pub total: usize,
+    pub detected_count: usize,
+    pub outro_detected_count: usize,
+    pub method: String,
+    pub error: Option<String>,
+    pub ffmpeg_downloading: bool,
+    pub ffmpeg_progress: Option<u8>,
+}
+
+impl IntroJobStatus {
+    fn queued(show_id: String) -> Self {
+        Self {
+            show_id,
+            scanning: true,
+            phase: "Queued…".to_string(),
+            completed: 0,
+            total: 0,
+            detected_count: 0,
+            outro_detected_count: 0,
+            method: String::new(),
+            error: None,
+            ffmpeg_downloading: false,
+            ffmpeg_progress: None,
+        }
+    }
+
+    fn done(
+        show_id: String,
+        completed: usize,
+        total: usize,
+        detected_count: usize,
+        outro_detected_count: usize,
+        method: impl Into<String>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            show_id,
+            scanning: false,
+            phase: "Done".to_string(),
+            completed,
+            total,
+            detected_count,
+            outro_detected_count,
+            method: method.into(),
+            error,
+            ffmpeg_downloading: false,
+            ffmpeg_progress: None,
+        }
+    }
+
+    fn error(show_id: String, total: usize, err: impl Into<String>) -> Self {
+        Self::done(show_id, 0, total, 0, 0, String::new(), Some(err.into()))
+    }
+
+    fn idle(show_id: String, show: &ShowRecord, ll: &EpisodeLinkedList) -> Self {
+        Self {
+            show_id,
+            scanning: false,
+            phase: if show.intro_scanned_at.is_some() {
+                "Done".to_string()
+            } else {
+                "Idle".to_string()
+            },
+            completed: 0,
+            total: ll.len(),
+            detected_count: ll
+                .iter()
+                .filter(|ep| ep.intro_start_sec.is_some() && ep.intro_end_sec.is_some())
+                .count(),
+            outro_detected_count: ll.iter().filter(|ep| ep.outro_start_sec.is_some()).count(),
+            method: String::new(),
+            error: None,
+            ffmpeg_downloading: false,
+            ffmpeg_progress: None,
+        }
+    }
+}
+
+struct JobEntry {
+    gen: u64,
+    chapters_checked: bool,
+    status: IntroJobStatus,
+}
+
+/// Coordinates background intro/outro scan jobs (at most one active scan at a time).
+pub struct IntroJobManager {
+    jobs: StdMutex<HashMap<String, JobEntry>>,
+    next_gen: AtomicU64,
+    semaphore: Arc<Semaphore>,
+}
+
+impl IntroJobManager {
+    pub(super) fn new() -> Self {
+        Self {
+            jobs: StdMutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
+            semaphore: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    pub(super) fn status_for(&self, show_id: &str) -> Option<IntroJobStatus> {
+        lock_unpoisoned(&self.jobs)
+            .get(show_id)
+            .map(|entry| entry.status.clone())
+    }
+
+    fn scanning_if_chapters_checked(&self, show_id: &str) -> Option<IntroJobStatus> {
+        lock_unpoisoned(&self.jobs)
+            .get(show_id)
+            .filter(|entry| entry.chapters_checked && entry.status.scanning)
+            .map(|entry| entry.status.clone())
+    }
+
+    fn is_current_gen(&self, show_id: &str, gen: u64) -> bool {
+        lock_unpoisoned(&self.jobs).get(show_id).map(|e| e.gen) == Some(gen)
+    }
+
+    fn mark_chapters_checked(&self, show_id: &str, gen: u64) {
+        let mut jobs = lock_unpoisoned(&self.jobs);
+        if let Some(entry) = jobs.get_mut(show_id) {
+            if entry.gen == gen {
+                entry.chapters_checked = true;
+            }
+        }
+    }
+
+    fn update_status_if_gen(&self, show_id: &str, gen: u64, f: impl FnOnce(&mut IntroJobStatus)) {
+        let mut jobs = lock_unpoisoned(&self.jobs);
+        if let Some(entry) = jobs.get_mut(show_id) {
+            if entry.gen == gen {
+                f(&mut entry.status);
+            }
+        }
+    }
+
+    fn finish_if_gen(&self, show_id: &str, gen: u64, finished: IntroJobStatus) {
+        let mut jobs = lock_unpoisoned(&self.jobs);
+        if let Some(entry) = jobs.get_mut(show_id) {
+            if entry.gen == gen {
+                entry.chapters_checked = true;
+                entry.status = finished;
+            }
+        }
+    }
+
+    pub(super) fn set_completed_sync(&self, status: IntroJobStatus) {
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.jobs).insert(
+            status.show_id.clone(),
+            JobEntry {
+                gen,
+                chapters_checked: true,
+                status,
+            },
+        );
+    }
+
+    pub(super) fn remove(&self, show_id: &str) {
+        lock_unpoisoned(&self.jobs).remove(show_id);
+    }
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct DetectIntrosReq {
     force: Option<bool>,
-    mark_scanned: Option<bool>,
-    intro_template: Option<Value>,
-    fingerprints: Option<Vec<Value>>,
-    tail_fingerprints: Option<Vec<Value>>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ClientFingerprintDto {
-    #[serde(deserialize_with = "deserialize_opt_lenient_string")]
-    episode_id: Option<String>,
-    vectors: Vec<Vec<f64>>,
-    step_sec: Option<f64>,
-    duration_sec: Option<f64>,
-    offset_sec: Option<f64>,
-    flat_flags: Option<Vec<bool>>,
+#[derive(Serialize)]
+struct DetectIntrosResponse {
+    show: ShowRecord,
+    linked_list: LinkedListJson,
+    #[serde(flatten)]
+    status: IntroJobStatus,
 }
 
-struct IntroDetectionPass {
-    detected: HashMap<String, IntroSpan>,
-    method: String,
-    needs_visual: bool,
-    mark_scanned: bool,
-    intro_template: Option<IntroTemplate>,
-}
-
-fn parse_client_fingerprints(
-    raw_fps: Vec<Value>,
-    valid_ids: &HashSet<&str>,
-) -> Vec<EpisodeFingerprint> {
-    raw_fps
-        .into_iter()
-        .filter_map(|item| {
-            let dto: ClientFingerprintDto = serde_json::from_value(item).ok()?;
-            let ep_id = dto
-                .episode_id
-                .filter(|id| valid_ids.contains(id.as_str()))?;
-            if dto.vectors.is_empty() {
-                return None;
-            }
-            let step_sec = dto.step_sec.unwrap_or(1.5);
-            let duration_sec = dto.duration_sec.unwrap_or(0.0);
-            let offset_sec = dto.offset_sec.unwrap_or(0.0);
-            if !offset_sec.is_finite() || offset_sec < 0.0 {
-                return None;
-            }
-            Some(
-                build_fingerprint(
-                    ep_id,
-                    step_sec,
-                    &dto.vectors,
-                    dto.flat_flags.as_deref(),
-                    duration_sec,
-                    "visual",
-                    8.0,
-                )
-                .with_offset(offset_sec),
-            )
-        })
-        .collect()
-}
-
-fn episode_detection_inputs(ll: &EpisodeLinkedList) -> Vec<EpisodeSpec> {
+fn build_server_inputs(ll: &EpisodeLinkedList) -> Vec<ServerEpisodeInput> {
     let non_extras: Vec<_> = ll.iter().filter(|n| !n.is_extra).collect();
     let targets = if non_extras.len() >= 2 {
         non_extras
@@ -101,84 +219,321 @@ fn episode_detection_inputs(ll: &EpisodeLinkedList) -> Vec<EpisodeSpec> {
     };
     targets
         .into_iter()
-        .map(|n| (n.id.clone(), PathBuf::from(&n.file_path), n.duration_sec))
+        .map(|n| ServerEpisodeInput {
+            id: n.id.clone(),
+            path: PathBuf::from(&n.file_path),
+            duration_sec: n.duration_sec,
+            season: n.season,
+        })
         .collect()
 }
 
-fn parse_intro_template(raw: Option<Value>) -> Result<Option<IntroTemplate>> {
-    let Some(val) = raw.filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let tmpl: IntroTemplate = serde_json::from_value(val)
-        .map_err(|_| NotflixError::BadRequest("Invalid intro_template".to_string()))?;
-    if tmpl.vectors.is_empty()
-        || tmpl.vectors.len() != tmpl.flat_flags.len()
-        || !tmpl.step_sec.is_finite()
-        || tmpl.step_sec < MIN_TEMPLATE_STEP_SEC
-    {
-        return Err(NotflixError::BadRequest(
-            "Invalid intro_template".to_string(),
-        ));
-    }
-    Ok(Some(tmpl))
-}
-
-fn run_intro_pass(
-    fingerprints: Option<Vec<Value>>,
-    mark_scanned_opt: Option<bool>,
-    ll: &EpisodeLinkedList,
-    valid_ids: &HashSet<&str>,
-    request_template: Option<IntroTemplate>,
-    ep_specs: &mut Option<Vec<EpisodeSpec>>,
-) -> IntroDetectionPass {
-    let Some(raw_fps) = fingerprints else {
-        let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
-        let (detected, method, needs_visual) = detect_show_intros_server(specs, true);
-        return IntroDetectionPass {
-            detected,
-            method,
-            needs_visual,
-            mark_scanned: !needs_visual,
-            intro_template: None,
-        };
-    };
-
-    let parsed_fps = parse_client_fingerprints(raw_fps, valid_ids);
-    let (detected, intro_template) = if let Some(tmpl) = request_template {
-        let detected = match_episodes_against_template(&parsed_fps, &tmpl);
-        (detected, Some(tmpl))
-    } else {
-        let discovered = discover_intro_template_default(&parsed_fps);
-        let detected = discovered
-            .as_ref()
-            .map(|t| match_episodes_against_template(&parsed_fps, t))
-            .unwrap_or_default();
-        (detected, discovered)
-    };
-
-    IntroDetectionPass {
-        detected,
-        method: "visual".to_string(),
-        needs_visual: false,
-        mark_scanned: mark_scanned_opt.unwrap_or(true),
-        intro_template,
+fn friendly_phase_label(phase: &str) -> String {
+    match phase {
+        "chapters" => "Checking chapters…".to_string(),
+        "audio_refs" | "audio_match" => "Analyzing episode audio".to_string(),
+        "visual_refs" | "visual_match" => "Analyzing episode video".to_string(),
+        "outro_audio" | "outro_visual" => "Detecting credits / outro".to_string(),
+        _ => "Analyzing episodes".to_string(),
     }
 }
 
-fn run_outro_pass(
-    tail_fingerprints: Option<Vec<Value>>,
-    ll: &EpisodeLinkedList,
-    valid_ids: &HashSet<&str>,
-    ep_specs: &mut Option<Vec<EpisodeSpec>>,
-) -> HashMap<String, IntroSpan> {
-    if let Some(raw_tails) = tail_fingerprints {
-        let parsed_tails = parse_client_fingerprints(raw_tails, valid_ids);
-        if parsed_tails.len() >= 2 {
-            return find_shared_outros(&parsed_tails);
+fn chapters_sufficient(
+    chapters: &ChapterScanResult,
+    total: usize,
+    ffmpeg_manager: &FfmpegManager,
+) -> bool {
+    let min_intros = (total / 2).max(1);
+    let ffmpeg_unavailable = resolve_ffmpeg().is_none() && !ffmpeg_manager.is_downloading();
+    !chapters.intros.is_empty()
+        && chapters.intros.len() >= min_intros
+        && (ffmpeg_unavailable || chapters.outros.len() >= total)
+}
+
+async fn persist_show_detection(
+    state: &AppState,
+    show_id: &str,
+    scope: Option<&UserScope>,
+    intros_map: HashMap<String, IntroSpan>,
+    outros_map: HashMap<String, IntroSpan>,
+    force: bool,
+) -> Result<Option<(ShowRecord, EpisodeLinkedList)>> {
+    let sid = show_id.to_string();
+    let scope = scope.cloned();
+    state
+        .with_store(move |store| {
+            let Some((mut updated_show, mut updated_ll)) =
+                store.save_show_intros(&sid, &intros_map, !force, true)?
+            else {
+                return Ok(None);
+            };
+
+            if !outros_map.is_empty() {
+                if let Some((s, l)) = store.save_show_outros(&sid, &outros_map, !force)? {
+                    updated_show = s;
+                    updated_ll = l;
+                }
+            }
+
+            if let Some(sc) = scope.as_ref().filter(|s| !s.is_local()) {
+                if let Some((s, l)) = store.get_show_for(&sid, sc)? {
+                    updated_show = s;
+                    updated_ll = l;
+                }
+            }
+            Ok(Some((updated_show, updated_ll)))
+        })
+        .await
+}
+
+fn detect_intros_response(
+    show: ShowRecord,
+    ll: EpisodeLinkedList,
+    status: IntroJobStatus,
+) -> Response {
+    json_no_store(
+        StatusCode::OK,
+        DetectIntrosResponse {
+            show,
+            linked_list: ll.to_json(),
+            status,
+        },
+    )
+}
+
+/// Queue a deduplicated server-side background intro/outro scan for `show_id`.
+///
+/// If a scan is already running for `show_id`, returns its existing [`IntroJobStatus`]
+/// without spawning a duplicate task.
+pub(super) fn enqueue_background_scan(
+    state: &AppState,
+    show_id: String,
+    force: bool,
+) -> IntroJobStatus {
+    enqueue_background_scan_with_chapters(state, show_id, None, force)
+}
+
+fn enqueue_background_scan_with_chapters(
+    state: &AppState,
+    show_id: String,
+    mut precomputed_chapters: Option<ChapterScanResult>,
+    force: bool,
+) -> IntroJobStatus {
+    let (gen, initial) = {
+        let mut jobs = lock_unpoisoned(&state.intro_jobs.jobs);
+        if let Some(existing) = jobs.get_mut(&show_id) {
+            if existing.status.scanning {
+                if precomputed_chapters.is_some() {
+                    existing.chapters_checked = true;
+                }
+                return existing.status.clone();
+            }
         }
-    }
-    let specs = ep_specs.get_or_insert_with(|| episode_detection_inputs(ll));
-    detect_show_outros_server(specs, true)
+        let gen = state.intro_jobs.next_gen.fetch_add(1, Ordering::Relaxed);
+        let initial = IntroJobStatus::queued(show_id.clone());
+        jobs.insert(
+            show_id.clone(),
+            JobEntry {
+                gen,
+                chapters_checked: precomputed_chapters.is_some(),
+                status: initial.clone(),
+            },
+        );
+        (gen, initial)
+    };
+
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _permit = match state.intro_jobs.semaphore.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                state.intro_jobs.finish_if_gen(
+                    &show_id,
+                    gen,
+                    IntroJobStatus::error(show_id.clone(), 0, "Intro scan queue closed"),
+                );
+                return;
+            }
+        };
+
+        if !state.intro_jobs.is_current_gen(&show_id, gen) {
+            return;
+        }
+
+        let sid = show_id.clone();
+        let show_res = state.with_store(move |store| store.get_show(&sid)).await;
+        let (show, ll) = match show_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                state.intro_jobs.finish_if_gen(
+                    &show_id,
+                    gen,
+                    IntroJobStatus::done(show_id.clone(), 0, 0, 0, 0, "none", None),
+                );
+                return;
+            }
+            Err(e) => {
+                state.intro_jobs.finish_if_gen(
+                    &show_id,
+                    gen,
+                    IntroJobStatus::error(show_id.clone(), 0, e.to_string()),
+                );
+                return;
+            }
+        };
+
+        if show.media_type == "movie" || ll.len() < 2 {
+            state.intro_jobs.finish_if_gen(
+                &show_id,
+                gen,
+                IntroJobStatus::done(show_id.clone(), 0, 0, 0, 0, "insufficient_episodes", None),
+            );
+            return;
+        }
+
+        let inputs = build_server_inputs(&ll);
+        let total = inputs.len();
+        state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
+            st.total = total;
+        });
+
+        // Parse chapters before waiting on an active ffmpeg download when not already scanned.
+        if precomputed_chapters.is_none() && state.ffmpeg_manager.is_downloading() {
+            let chapter_inputs = inputs.clone();
+            if let Ok(chapter_result) =
+                run_blocking(move || detect_chapters_server(&chapter_inputs)).await
+            {
+                if chapters_sufficient(&chapter_result, total, &state.ffmpeg_manager) {
+                    if !state.intro_jobs.is_current_gen(&show_id, gen) {
+                        return;
+                    }
+                    let detected_count = chapter_result.intros.len();
+                    let outro_detected_count = chapter_result.outros.len();
+                    let err = persist_show_detection(
+                        &state,
+                        &show_id,
+                        None,
+                        chapter_result.intros,
+                        chapter_result.outros,
+                        force,
+                    )
+                    .await
+                    .err()
+                    .map(|e| e.to_string());
+                    state.intro_jobs.finish_if_gen(
+                        &show_id,
+                        gen,
+                        IntroJobStatus::done(
+                            show_id.clone(),
+                            total,
+                            total,
+                            detected_count,
+                            outro_detected_count,
+                            "chapters",
+                            err,
+                        ),
+                    );
+                    return;
+                }
+                precomputed_chapters = Some(chapter_result);
+                state.intro_jobs.mark_chapters_checked(&show_id, gen);
+            }
+        }
+
+        // Wait cleanly for an active background ffmpeg download if needed.
+        if state.ffmpeg_manager.is_downloading() {
+            let mut waited_secs = 0u32;
+            while state.ffmpeg_manager.is_downloading() && waited_secs < FFMPEG_WAIT_MAX_SECS {
+                if !state.intro_jobs.is_current_gen(&show_id, gen) {
+                    return;
+                }
+                let pct = state.ffmpeg_manager.snapshot().progress_pct;
+                state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
+                    st.phase = "Downloading audio engine…".to_string();
+                    st.ffmpeg_downloading = true;
+                    st.ffmpeg_progress = pct;
+                });
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                waited_secs += 1;
+            }
+            state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
+                st.ffmpeg_downloading = false;
+                st.ffmpeg_progress = None;
+            });
+        }
+
+        if !state.intro_jobs.is_current_gen(&show_id, gen) {
+            return;
+        }
+
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(1, 2))
+            .unwrap_or(1);
+
+        let jobs = Arc::clone(&state.intro_jobs);
+        let sid = show_id.clone();
+        let report_res = run_blocking(move || {
+            detect_show_server_with_chapters(
+                &inputs,
+                precomputed_chapters,
+                true,
+                true,
+                max_workers,
+                |prog| {
+                    if prog.phase != "chapters" {
+                        jobs.mark_chapters_checked(&sid, gen);
+                    }
+                    let phase_label = friendly_phase_label(&prog.phase);
+                    jobs.update_status_if_gen(&sid, gen, |st| {
+                        st.phase = phase_label;
+                        st.completed = prog.completed;
+                        st.total = prog.total;
+                    });
+                },
+            )
+        })
+        .await;
+
+        let report = match report_res {
+            Ok(r) => r,
+            Err(e) => {
+                state.intro_jobs.finish_if_gen(
+                    &show_id,
+                    gen,
+                    IntroJobStatus::error(show_id.clone(), total, e.to_string()),
+                );
+                return;
+            }
+        };
+
+        if !state.intro_jobs.is_current_gen(&show_id, gen) {
+            return;
+        }
+
+        let detected_count = report.intros.len();
+        let outro_detected_count = report.outros.len();
+        let err =
+            persist_show_detection(&state, &show_id, None, report.intros, report.outros, force)
+                .await
+                .err()
+                .map(|e| e.to_string());
+
+        state.intro_jobs.finish_if_gen(
+            &show_id,
+            gen,
+            IntroJobStatus::done(
+                show_id.clone(),
+                total,
+                total,
+                detected_count,
+                outro_detected_count,
+                report.method,
+                err,
+            ),
+        );
+    });
+
+    initial
 }
 
 pub(super) async fn handle_detect_intros(
@@ -188,75 +543,101 @@ pub(super) async fn handle_detect_intros(
     body: Bytes,
 ) -> Result<Response> {
     let req: DetectIntrosReq = parse_json(&body)?;
-    let request_template = parse_intro_template(req.intro_template)?;
     let force = req.force.unwrap_or(false);
-    let ffmpeg_manager = Arc::clone(&state.ffmpeg_manager);
 
-    let payload = state
+    let sid = show_id.clone();
+    let sc = scope.clone();
+    let (show, ll) = state
         .with_store(move |store| {
             let (show, ll) = store
-                .get_show_for(&show_id, &scope)?
+                .get_show_for(&sid, &sc)?
                 .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-            if !scope.can_manage_show(&show) {
+            if !sc.can_manage_show(&show) {
                 return Err(NotflixError::Forbidden(
                     "You do not have permission to detect intros for this show".to_string(),
                 ));
             }
-
-            let valid_ids: HashSet<&str> = ll.iter().map(|n| n.id.as_str()).collect();
-            let mut ep_specs = None;
-            let pass = run_intro_pass(
-                req.fingerprints,
-                req.mark_scanned,
-                &ll,
-                &valid_ids,
-                request_template,
-                &mut ep_specs,
-            );
-            let outros = run_outro_pass(req.tail_fingerprints, &ll, &valid_ids, &mut ep_specs);
-
-            let detected_count = pass.detected.len();
-            let (mut updated_show, mut updated_ll) = store
-                .save_show_intros(&show_id, &pass.detected, !force, pass.mark_scanned)?
-                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-
-            let outro_count = outros.len();
-            if !outros.is_empty() {
-                if let Some((show_after, ll_after)) =
-                    store.save_show_outros(&show_id, &outros, true)?
-                {
-                    updated_show = show_after;
-                    updated_ll = ll_after;
-                }
-            }
-
-            if !scope.is_local() {
-                if let Some((scoped_show, scoped_ll)) = store.get_show_for(&show_id, &scope)? {
-                    updated_show = scoped_show;
-                    updated_ll = scoped_ll;
-                }
-            }
-
-            let (ffmpeg_downloading, ffmpeg_progress) =
-                if pass.needs_visual && ffmpeg_manager.is_downloading() {
-                    (true, ffmpeg_manager.snapshot().progress_pct)
-                } else {
-                    (false, None)
-                };
-
-            Ok(json!({
-                "show": updated_show,
-                "linked_list": updated_ll.to_json(),
-                "detected_count": detected_count,
-                "outro_detected_count": outro_count,
-                "method": pass.method,
-                "needs_client_visual_scan": pass.needs_visual,
-                "intro_template": pass.intro_template,
-                "ffmpeg_downloading": ffmpeg_downloading,
-                "ffmpeg_progress": ffmpeg_progress,
-            }))
+            Ok((show, ll))
         })
         .await?;
 
-    Ok(json_no_store(StatusCode::OK, payload))
+    if show.media_type == "movie" || ll.len() < 2 {
+        let status = IntroJobStatus::done(show_id, 0, 0, 0, 0, "insufficient_episodes", None);
+        state.intro_jobs.set_completed_sync(status.clone());
+        return Ok(detect_intros_response(show, ll, status));
+    }
+
+    if let Some(existing) = state.intro_jobs.scanning_if_chapters_checked(&show_id) {
+        return Ok(detect_intros_response(show, ll, existing));
+    }
+
+    let inputs = build_server_inputs(&ll);
+    let total = inputs.len();
+    let chapter_inputs = inputs.clone();
+    let chapter_result = run_blocking(move || detect_chapters_server(&chapter_inputs)).await?;
+
+    if chapters_sufficient(&chapter_result, total, &state.ffmpeg_manager) {
+        let detected_count = chapter_result.intros.len();
+        let outro_detected_count = chapter_result.outros.len();
+        let (updated_show, updated_ll) = persist_show_detection(
+            &state,
+            &show_id,
+            Some(&scope),
+            chapter_result.intros,
+            chapter_result.outros,
+            force,
+        )
+        .await?
+        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+
+        let status = IntroJobStatus::done(
+            show_id,
+            total,
+            total,
+            detected_count,
+            outro_detected_count,
+            "chapters",
+            None,
+        );
+        state.intro_jobs.set_completed_sync(status.clone());
+        return Ok(detect_intros_response(updated_show, updated_ll, status));
+    }
+
+    let status =
+        enqueue_background_scan_with_chapters(&state, show_id, Some(chapter_result), force);
+    Ok(detect_intros_response(show, ll, status))
+}
+
+pub(super) async fn handle_intro_status(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(show_id): AxumPath<String>,
+) -> Result<Response> {
+    let sid = show_id.clone();
+    let (show, ll) = state
+        .with_store(move |store| {
+            store
+                .get_show_for(&sid, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))
+        })
+        .await?;
+
+    let ffmpeg_downloading = state.ffmpeg_manager.is_downloading();
+    let ffmpeg_progress = if ffmpeg_downloading {
+        state.ffmpeg_manager.snapshot().progress_pct
+    } else {
+        None
+    };
+
+    let mut status = state
+        .intro_jobs
+        .status_for(&show_id)
+        .unwrap_or_else(|| IntroJobStatus::idle(show_id, &show, &ll));
+
+    if ffmpeg_downloading {
+        status.ffmpeg_downloading = true;
+        status.ffmpeg_progress = ffmpeg_progress;
+    }
+
+    Ok(json_no_store(StatusCode::OK, status))
 }

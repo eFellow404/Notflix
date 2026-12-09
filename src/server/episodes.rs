@@ -1,27 +1,32 @@
 //! Episode playback progress, manual intro override, and byte-range streaming endpoints.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::error::{NotflixError, Result};
+use crate::ffmpeg_bin::resolve_ffmpeg;
 use crate::linked_list::EpisodeNode;
 use crate::media::{
-    find_or_generate_episode_thumbnail, guess_image_mime, probe_audio_tracks, stream_remuxed_video,
-    stream_video_file,
+    extract_preview_frame_jpeg, find_or_generate_episode_thumbnail, generate_or_load_storyboard,
+    guess_image_mime, load_cached_storyboard, probe_audio_tracks, stream_remuxed_video,
+    stream_video_file, StoryboardMeta,
 };
 use crate::storage::NotflixStore;
 use crate::subtitles::{discover_subtitles, load_subtitle_as_vtt};
 
 use super::auth::AuthScope;
 use super::{
-    binary_response, json_no_store, media_cache_control, parse_json, read_file_or_not_found,
-    require_episode_for, AppState,
+    binary_response, json_no_store, lock_unpoisoned, parse_json, read_file_or_not_found,
+    require_episode_for, run_blocking, AppState,
 };
 
 #[derive(Deserialize, Default)]
@@ -49,10 +54,90 @@ pub(super) struct StreamQuery {
     audio: Option<usize>,
 }
 
-fn episode_or_404(store: &NotflixStore, node: Option<EpisodeNode>) -> Result<Response> {
+#[derive(Deserialize, Default)]
+pub(super) struct PreviewQuery {
+    t: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct StoryboardQuery {
+    duration: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct StoryboardReadyResp {
+    ready: bool,
+    generating: bool,
+    #[serde(flatten)]
+    meta: StoryboardMeta,
+    image_url: String,
+}
+
+/// Coordinates background storyboard sprite generation so at most one job runs at a time
+/// and duplicate requests for the same episode are deduplicated.
+pub struct StoryboardManager {
+    in_flight: StdMutex<HashSet<String>>,
+    semaphore: Semaphore,
+}
+
+struct StoryboardInFlightGuard {
+    manager: Arc<StoryboardManager>,
+    episode_id: String,
+}
+
+impl Drop for StoryboardInFlightGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.manager.in_flight).remove(&self.episode_id);
+    }
+}
+
+impl StoryboardManager {
+    pub(super) fn new() -> Self {
+        Self {
+            in_flight: StdMutex::new(HashSet::new()),
+            semaphore: Semaphore::new(1),
+        }
+    }
+
+    pub(super) fn spawn_generation(
+        self: &Arc<Self>,
+        video_path: PathBuf,
+        cache_dir: PathBuf,
+        episode_id: String,
+        duration_hint_sec: f64,
+    ) {
+        {
+            let mut active = lock_unpoisoned(&self.in_flight);
+            if !active.insert(episode_id.clone()) {
+                return;
+            }
+        }
+
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = StoryboardInFlightGuard {
+                manager: Arc::clone(&manager),
+                episode_id: episode_id.clone(),
+            };
+            let Ok(_permit) = manager.semaphore.acquire().await else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                generate_or_load_storyboard(&video_path, &cache_dir, &episode_id, duration_hint_sec)
+            })
+            .await;
+        });
+    }
+}
+
+fn thumbs_dir(store: &NotflixStore) -> PathBuf {
+    store.db_dir().join("thumbs")
+}
+
+fn episode_json_or_404(store: &NotflixStore, node: Option<EpisodeNode>) -> Result<Value> {
     let node = node.ok_or_else(|| NotflixError::NotFound("Episode not found".to_string()))?;
     let ep_json = store.episode_to_json_with_links(&node)?;
-    Ok(json_no_store(StatusCode::OK, json!({ "episode": ep_json })))
+    Ok(json!({ "episode": ep_json }))
 }
 
 pub(super) async fn handle_progress_update(
@@ -68,16 +153,21 @@ pub(super) async fn handle_progress_update(
         ));
     }
 
-    let updated = state.store.update_progress_for(
-        &episode_id,
-        req.position_sec,
-        req.duration_sec,
-        req.watched,
-        req.set_current,
-        req.reset_position.unwrap_or(false),
-        &scope,
-    )?;
-    episode_or_404(&state.store, updated)
+    let payload = state
+        .with_store(move |store| {
+            let updated = store.update_progress_for(
+                &episode_id,
+                req.position_sec,
+                req.duration_sec,
+                req.watched,
+                req.set_current,
+                req.reset_position.unwrap_or(false),
+                &scope,
+            )?;
+            episode_json_or_404(store, updated)
+        })
+        .await?;
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_intro_update(
@@ -101,15 +191,20 @@ pub(super) async fn handle_intro_update(
         }
     };
 
-    let updated = state.store.set_episode_intro_for(
-        &episode_id,
-        start_sec,
-        end_sec,
-        1.0,
-        "manual",
-        &scope,
-    )?;
-    episode_or_404(&state.store, updated)
+    let payload = state
+        .with_store(move |store| {
+            let updated = store.set_episode_intro_for(
+                &episode_id,
+                start_sec,
+                end_sec,
+                1.0,
+                "manual",
+                &scope,
+            )?;
+            episode_json_or_404(store, updated)
+        })
+        .await?;
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_episode_tracks(
@@ -167,7 +262,7 @@ pub(super) async fn handle_episode_thumbnail(
     let (bytes, mime) = state
         .with_store(move |store| {
             let ep = require_episode_for(store, &episode_id, &scope)?;
-            let cache_dir = store.db_dir().join("thumbs");
+            let cache_dir = thumbs_dir(store);
             let thumb_path = find_or_generate_episode_thumbnail(
                 Path::new(&ep.file_path),
                 &cache_dir,
@@ -179,8 +274,118 @@ pub(super) async fn handle_episode_thumbnail(
         })
         .await?;
 
-    let cache_control = media_cache_control(state.server_config.auth_enabled, 86400);
-    Ok(binary_response(StatusCode::OK, mime, &cache_control, bytes))
+    Ok(state.cached_binary_response(mime, 86400, bytes))
+}
+
+pub(super) async fn handle_episode_preview(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(episode_id): AxumPath<String>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Response> {
+    let ep = state
+        .with_store(move |store| require_episode_for(store, &episode_id, &scope))
+        .await?;
+
+    let t = query
+        .t
+        .filter(|v| v.is_finite() && (0.0..=86400.0).contains(v))
+        .ok_or_else(|| NotflixError::BadRequest("Invalid preview timestamp".to_string()))?;
+
+    let clamped_t = if ep.duration_sec > 1.0 {
+        t.min((ep.duration_sec - 0.5).max(0.0))
+    } else {
+        t
+    };
+
+    let _permit = state
+        .preview_semaphore
+        .acquire()
+        .await
+        .map_err(|e| NotflixError::Internal(format!("Preview semaphore closed: {e}")))?;
+
+    let jpeg_opt =
+        run_blocking(move || extract_preview_frame_jpeg(Path::new(&ep.file_path), clamped_t))
+            .await?;
+    drop(_permit);
+
+    let bytes =
+        jpeg_opt.ok_or_else(|| NotflixError::NotFound("Preview frame unavailable".to_string()))?;
+    Ok(state.cached_binary_response("image/jpeg", 86400, bytes))
+}
+
+pub(super) async fn handle_episode_storyboard(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(episode_id): AxumPath<String>,
+    Query(query): Query<StoryboardQuery>,
+) -> Result<Response> {
+    let (ep, cache_dir, cached, has_ffmpeg) = state
+        .with_store(move |store| {
+            let ep = require_episode_for(store, &episode_id, &scope)?;
+            let cache_dir = thumbs_dir(store);
+            let cached = load_cached_storyboard(&cache_dir, &ep.id);
+            let has_ffmpeg = cached.is_some() || resolve_ffmpeg().is_some();
+            Ok((ep, cache_dir, cached, has_ffmpeg))
+        })
+        .await?;
+
+    if let Some((_, meta)) = cached {
+        let image_url = format!("/api/episodes/{}/storyboard/image", ep.id);
+        return Ok(json_no_store(
+            StatusCode::OK,
+            StoryboardReadyResp {
+                ready: true,
+                generating: false,
+                meta,
+                image_url,
+            },
+        ));
+    }
+
+    if !has_ffmpeg {
+        return Ok(json_no_store(
+            StatusCode::OK,
+            json!({
+                "ready": false,
+                "generating": false,
+            }),
+        ));
+    }
+
+    let hint = query
+        .duration
+        .filter(|d| d.is_finite() && *d >= 2.0)
+        .unwrap_or(ep.duration_sec);
+    state
+        .storyboard_jobs
+        .spawn_generation(PathBuf::from(&ep.file_path), cache_dir, ep.id, hint);
+
+    Ok(json_no_store(
+        StatusCode::OK,
+        json!({
+            "ready": false,
+            "generating": true,
+        }),
+    ))
+}
+
+pub(super) async fn handle_episode_storyboard_image(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(episode_id): AxumPath<String>,
+) -> Result<Response> {
+    let bytes = state
+        .with_store(move |store| {
+            let ep = require_episode_for(store, &episode_id, &scope)?;
+            let cache_dir = thumbs_dir(store);
+            let (jpg_path, _) = load_cached_storyboard(&cache_dir, &ep.id)
+                .ok_or_else(|| NotflixError::NotFound("Storyboard not found".to_string()))?;
+            read_file_or_not_found(&jpg_path, "Storyboard not found")
+        })
+        .await?;
+
+    Ok(state.cached_binary_response("image/jpeg", 86400, bytes))
 }
 
 pub(super) async fn handle_stream_get(
@@ -190,7 +395,10 @@ pub(super) async fn handle_stream_get(
     Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let ep = match require_episode_for(&state.store, &episode_id, &scope) {
+    let ep = match state
+        .with_store(move |store| require_episode_for(store, &episode_id, &scope))
+        .await
+    {
         Ok(ep) => ep,
         Err(e) => return e.into_response(),
     };
@@ -211,7 +419,10 @@ pub(super) async fn handle_stream_head(
     AxumPath(episode_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let ep = match require_episode_for(&state.store, &episode_id, &scope) {
+    let ep = match state
+        .with_store(move |store| require_episode_for(store, &episode_id, &scope))
+        .await
+    {
         Ok(ep) => ep,
         Err(NotflixError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return e.into_response(),

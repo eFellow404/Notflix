@@ -3,6 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use uuid::Uuid;
+
+use super::{
+    atomic_rename_file, is_non_empty_file, is_valid_jpeg_file, sanitize_episode_id, TempFileGuard,
+};
 use crate::ffmpeg_bin::resolve_ffmpeg;
 
 const THUMB_EXTRACT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -129,24 +134,6 @@ fn find_sidecar_thumbnail(video_path: &Path) -> Option<PathBuf> {
     })
 }
 
-fn sanitize_episode_id(episode_id: &str) -> String {
-    let safe: String = episode_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "episode".to_string()
-    } else {
-        safe
-    }
-}
-
 enum ExtractResult {
     Ok,
     Failed,
@@ -170,18 +157,24 @@ fn try_extract_thumbnail(
         "-i",
     ])
     .arg(video_path)
-    .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+    .args([
+        "-an",
+        "-sn",
+        "-dn",
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=480:-2",
+        "-q:v",
+        "4",
+    ])
     .arg(tmp_path);
 
     let outcome = crate::util::run_command_with_timeout(&mut cmd, THUMB_EXTRACT_TIMEOUT, false);
     if outcome.spawn_error.is_some() {
         return ExtractResult::FfmpegMissing;
     }
-    let non_empty = outcome.success()
-        && std::fs::metadata(tmp_path)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
-    if non_empty {
+    if outcome.success() && is_valid_jpeg_file(tmp_path) {
         ExtractResult::Ok
     } else {
         ExtractResult::Failed
@@ -203,10 +196,7 @@ pub fn find_or_generate_episode_thumbnail(
     // Step 2: Existing non-empty cached thumbnail.
     let safe_id = sanitize_episode_id(episode_id);
     let cached = cache_dir.join(format!("{safe_id}.jpg"));
-    if std::fs::metadata(&cached)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
-    {
+    if is_non_empty_file(&cached) {
         return Some(cached);
     }
 
@@ -217,7 +207,8 @@ pub fn find_or_generate_episode_thumbnail(
     let ffmpeg_bin = resolve_ffmpeg()?;
     std::fs::create_dir_all(cache_dir).ok()?;
 
-    let tmp_path = cache_dir.join(format!(".{safe_id}.{}.tmp.jpg", uuid::Uuid::new_v4()));
+    let tmp_path = cache_dir.join(format!(".{safe_id}.{}.tmp.jpg", Uuid::new_v4()));
+    let _guard = TempFileGuard::new(vec![tmp_path.clone()]);
     let extracted =
         match try_extract_thumbnail(&ffmpeg_bin, video_path, &tmp_path, THUMB_PRIMARY_SEEK) {
             ExtractResult::Ok => true,
@@ -232,20 +223,10 @@ pub fn find_or_generate_episode_thumbnail(
         };
 
     if !extracted {
-        let _ = std::fs::remove_file(&tmp_path);
         return None;
     }
 
-    if std::fs::rename(&tmp_path, &cached).is_ok() {
-        return Some(cached);
-    }
-
-    // Handle concurrent writer race (particularly on Windows where rename does not overwrite).
-    let _ = std::fs::remove_file(&tmp_path);
-    if std::fs::metadata(&cached)
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
-    {
+    if atomic_rename_file(&tmp_path, &cached) || is_non_empty_file(&cached) {
         Some(cached)
     } else {
         None

@@ -1,48 +1,81 @@
 # Notflix
 
-A lightweight, single-binary local TV show player written in **Rust**, built for plain folders of DVD-ripped video files.
+A lightweight, single-binary TV show & movie player written in **Rust**, built for plain folders of DVD-ripped video files—with an optional multi-user self-hosted server executable for streaming across devices.
+
+[Features](#features) · [Quickstart](#quickstart) · [Keyboard Shortcuts](#keyboard-shortcuts-watch-view) · [Server Guide (`notflix-server`)](SERVER.md) · [Development](#development--testing)
+
+---
+
+## Two Executables, One Codebase
+
+| Executable | Best For | Auth & Storage | Highlights |
+| --- | --- | --- | --- |
+| **`notflix`** | Personal local playback on your computer | Single-user, zero-login (`127.0.0.1:8080`) | Auto-opens browser, instant folder browser, automatic self-updates |
+| **`notflix-server`** | Hosting on a Raspberry Pi or home server | Multi-user Argon2id accounts, `HttpOnly` cookies, invite passcode | Browser TV & Movie chunked uploads, Shared/Private visibility, per-user progress — see **[SERVER.md](SERVER.md)** |
+
+Both binaries embed the exact same web UI (`rust-embed`) and SQLite engine (`rusqlite`), so once signed in on `notflix-server`, the interface and player feel identical to local `notflix`.
+
+---
 
 ## Features
 
-- **Single Standalone Executable**: Compiles into one native binary for **Linux, macOS, and Windows** with the entire web UI embedded (`rust-embed`) and SQLite bundled (`rusqlite`) — zero Python, runtime, or external database setup needed.
-- **Plain Folder Library**: Add any local folder containing TV episodes (flat folders or nested `Season` / `Disc` subfolders) using the built-in folder picker or by pasting a path.
-- **Intelligent Episode Ordering**: Automatically inspects folder structure and messy DVD rip filenames—handling `S01E02`, `1x02`, `Season 1 Episode 2`, MakeMKV `Disc 1/title_t00.mkv`, `VTS_01_1.VOB`, 3-digit `101/201` season codes, natural numbering (`ep2` before `ep10`), constant show-title numbers (`24`, `The 100`), `Pilot` detection, and `Extras`/`Bonus` separation.
-- **Persisted Doubly Linked List**: Stores every show's episode sequence in a genuine doubly linked list (`EpisodeLinkedList` with `head`, `tail`, `current`, and `prev`/`next` pointers persisted in SQLite).
-- **Async HTTP 206 Video Streaming**: Powered by `tokio` + `axum` with 256 KiB chunked streaming, instant scrubbing, and silent disconnect handling.
-- **Automatic Timeplace Saving**: Saves your exact playback second periodically, on pause/seek/episode switch, and on tab close (`sendBeacon`), resuming right where you stopped.
-- **Instant Next / Previous Episode**: Click **Next Episode** right at the start of any episode (via the top bar, quick overlay, or `N` shortcut) to step along `current.next` in $O(1)$.
-- **Automatic Intro & Outro Detection**: Finds repeating opening sequences across episodes (via pure-Rust MKV/MP4 chapters, optional `ffmpeg` audio fingerprinting, and built-in zero-dependency browser visual frame matching) for fullscreen **Skip Intro**, and detects closing credits/outros to trigger the **Up Next** card right when credits roll.
-- **Automatic Subtitles (`.srt` & `.vtt`)**: Auto-discovers subtitle files beside episodes or inside `Subs/` / `Subtitles/` subfolders, converts `.srt` (including Latin-1/UTF-8) to WebVTT on the fly in pure Rust, and provides a fullscreen **CC** toggle (`C` shortcut).
-- **On-the-Fly Audio Remuxing & Track Selection**: When `ffmpeg`/`ffprobe` is installed, probes audio tracks (flagging browser-incompatible DVD codecs like AC3/DTS/TrueHD) and streams lossless video + AAC audio remuxes with audio track switching and a one-click **Fix Audio (Remux)** fallback.
-- **Local Posters, Thumbnails & Continue Watching**: Automatically renders local show artwork (`poster.jpg`, `folder.png`, `cover.webp`, etc.), sidecar or lazy-cached episode thumbnails, and a horizontal **Continue Watching** strip for shows in progress.
-- **Portable Watch-History Export / Import**: Export and restore your watch progress, watched flags, and intro/outro markers as portable JSON matched across operating systems by folder path or show name.
-- **Auto-Open Browser on Launch**: Automatically opens Notflix in your default browser on startup (disable with `--no-open` or `NOTFLIX_NO_OPEN=1`).
-- **Non-Destructive Rescan & Manual Overrides**: Re-check folders anytime to pick up new or removed files without losing saved watch progress, or customize episode playback order.
-- **Automatic Git & GitHub Releases Updates (Offline-Safe)**: Updates seamlessly from either a Git checkout or standalone GitHub Releases binaries (pure-Rust TLS, magic-byte integrity verification, WAL-safe SQLite backup before swap, and automatic `.old` cleanup on Windows).
-- **Dedicated Multi-User Web Server (`notflix-server`)**: Separate headless server binary for hosting Notflix on a Raspberry Pi or home server with username/password login, invite-passcode self-registration, per-user watch progress, shared/private visibility, and resumable browser uploads for TV shows and movies—while keeping the exact same UI once signed in. See **[SERVER.md](SERVER.md)** for the full setup guide.
+### Smart Folder Library
+- **Zero-Config Folder Scanning**: Point Notflix at any local folder (flat folders or nested `Season` / `Disc` / `Bonus` subfolders) via the built-in folder picker or by pasting a path.
+- **Intelligent DVD-Rip Ordering**: Handles `S01E02`, `1x02`, `Season 1 Episode 2`, MakeMKV `Disc 1/title_t00.mkv`, DVD `VTS_01_1.VOB`, 3-digit `101/201` codes via sibling consensus, natural numeric sorting (`ep2` before `ep10`), constant show-title number suppression (`24`, `The 100`), `Pilot` priority, and `Extras`/`Bonus` separation.
+- **Persisted Doubly Linked List**: Maintains episode playback order in `EpisodeLinkedList` (`head`, `tail`, `current`, `prev`/`next` pointers) in SQLite for $O(1)$ Next/Previous navigation and drag-and-drop manual reordering.
+- **Non-Destructive Rescans**: Pick up newly added or removed episodes anytime without losing watch progress, intro/outro markers, or manual ordering.
+- **Local Posters, Thumbnails & Continue Watching**: Renders local show artwork (`poster.jpg`, `folder.png`, `cover.webp`, etc.), sidecar or lazy-cached episode thumbnails, and a **Continue Watching** strip for shows in progress.
+
+### Cinema Playback & Hover Previews
+- **Async HTTP 206 Video Streaming**: Powered by `tokio` + `axum` with 256 KiB chunked byte-range streaming, instant scrubbing, and silent disconnect handling.
+- **Seek-Bar Hover Frame Previews**: Hovering over the progress bar displays a live preview frame box (instant on-demand `ffmpeg` frames plus cached `160×90` sprite-sheet storyboards for 60fps scrubbing).
+- **Automatic Timeplace Saving**: Persists playback position periodically, on pause/seek/episode switch, and on tab close (`navigator.sendBeacon`), resuming right where you stopped.
+- **Automatic Subtitles (`.srt` & `.vtt`)**: Discovers subtitle tracks alongside video files or inside `Subs/` / `Subtitles/` subfolders, converts `.srt` (UTF-8 & Latin-1) to WebVTT in pure Rust, and provides a fullscreen **CC** toggle (`C`).
+- **On-the-Fly Audio Track Switching & Remuxing**: Uses `ffprobe` to detect browser-incompatible DVD audio (AC3, EAC3, DTS, TrueHD) and streams lossless video + stereo AAC audio via `ffmpeg` (`-c:v copy`) with a one-click **Fix Audio (Remux)** fallback.
+
+### 100% Server-Side Intro & Outro Detection
+- **4-Stage Automated Pipeline** (zero browser video scanning):
+  1. **Embedded Chapters**: Pure-Rust MKV (EBML) and MP4 (`chpl`/`trak`) chapter parsing.
+  2. **Acoustic + Chroma Fingerprinting**: `ffmpeg` 8 kHz / 0.5s 24-band spectral + 12-bin Pitch-Class Chroma matching with Cepstral Mean Normalization (CMN).
+  3. **Visual Fallback**: Server-side `ffmpeg` `16×12` RGB24 frame matching when audio matching misses (e.g. silent title cards or dubbed tracks).
+  4. **Precision Boundary Snapping**: ±1.5s silence-dip alignment plus `.srt`/`.vtt` dialogue-cue protection.
+- **Per-Season Grouping & Background Auto-Scan**: Detects distinct theme songs per season in the background whenever TV shows are added, uploaded, or rescanned—powering fullscreen **Skip Intro** (`S`) and smart **Up Next** when closing credits begin.
+
+### Zero-Setup Distribution & Multi-User Server
+- **Single Standalone Binary**: Zero Python, Node, or external database installation required; `ffmpeg`/`ffprobe` are resolved from `PATH` or downloaded automatically in the background into `<db_dir>/bin` on first run.
+- **Portable Watch-History Export / Import**: Back up and restore watch positions, watched flags, and intro/outro markers across machines and OSes via JSON.
+- **Offline-Safe Auto-Updater (`notflix`)**: Checks Git fast-forwards or GitHub Releases on launch with WAL-safe SQLite backups, executable magic-byte checks, and automatic `.old` cleanup on Windows.
+- **Multi-User Web Hosting (`notflix-server`)**: Host on a Raspberry Pi or home server with invite-passcode self-signup, per-user progress, and resumable chunked browser uploads for TV shows and movies—see **[SERVER.md](SERVER.md)**.
+
+---
 
 ## Quickstart
 
+### Prebuilt Binaries
+
+Download precompiled executables for Linux (`x86_64` & `aarch64` server), macOS (Apple Silicon & Intel), and Windows from [GitHub Releases](https://github.com/eFellow404/Notflix/releases/latest).
+
 ### Build & Run from Source
 
-Requires **Rust 1.80+** (`rustup` / `cargo`). No system SQLite or C library installation is required.
+Requires **Rust 1.80+** (`rustup` / `cargo`). No system SQLite or OpenSSL library installation is needed.
 
 ```bash
+# Run local Notflix directly
 cargo run --release --bin notflix
 ```
 
-Or build both standalone binaries (`notflix` and `notflix-server`) once and run directly:
+Or compile both binaries (`notflix` and `notflix-server`):
 
 ```bash
 cargo build --release --bins
 ./target/release/notflix
 ```
 
-Then open **http://127.0.0.1:8080** in your browser.
+Notflix opens **http://127.0.0.1:8080** automatically in your default browser.
 
 ### Multi-User Server Quickstart (`notflix-server`)
 
-Want to host Notflix on a Raspberry Pi or home server so you and friends can sign in from any browser and upload your own TV shows & movies?
+To host Notflix on a Raspberry Pi or home server so you and friends can sign in from any browser and upload TV shows & movies:
 
 ```bash
 ./target/release/notflix-server \
@@ -52,54 +85,73 @@ Want to host Notflix on a Raspberry Pi or home server so you and friends can sig
   --trust-proxy
 ```
 
-See **[SERVER.md](SERVER.md)** for the complete server guide, including Raspberry Pi setup, `systemd`, HTTPS over Tailscale on university/shared Wi-Fi, user/passcode management, and uploads.
+See **[SERVER.md](SERVER.md)** for Raspberry Pi setup, `systemd`, HTTPS over Tailscale on university/shared Wi-Fi, invite passcodes, and headless CLI user management.
 
 ### Local CLI Options (`notflix`)
 
-```bash
-notflix --host 127.0.0.1 --port 8080 --db ./my_notflix.db
-notflix --static-dir ./static          # Serve live frontend files from disk (dev mode)
-notflix --no-open                      # Do not auto-open the web browser on startup
-notflix --quiet                        # Suppress HTTP logs
-notflix --no-auto-update               # Skip startup remote update check
-notflix --check-update                 # Check remote status and exit
-notflix --update-timeout 5             # Network timeout in seconds (default: 5)
-```
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--host <HOST>` | `127.0.0.1` | HTTP bind address |
+| `--port <PORT>` | `8080` | HTTP listen port |
+| `--db <PATH>` | `~/.local/share/notflix/notflix.db` *(Unix)* / `%LOCALAPPDATA%\notflix\notflix.db` *(Windows)* | SQLite database path (or `NOTFLIX_DB_PATH`) |
+| `--static-dir <DIR>` | *(embedded)* | Serve live `static/` files from disk (dev mode) |
+| `--no-open` | `false` | Do not auto-open browser on launch (or `NOTFLIX_NO_OPEN=1`) |
+| `--quiet` | `false` | Suppress HTTP access logs |
+| `--no-auto-update` | `false` | Skip startup update check (or `NOTFLIX_AUTO_UPDATE=0`) |
+| `--check-update` | `false` | Check remote update status, print result, and exit |
+| `--update-timeout <SEC>` | `5` | Network timeout for update checks (seconds) |
+| `--no-ffmpeg-download` | `false` | Skip background download of `ffmpeg`/`ffprobe` (or `NOTFLIX_AUTO_FFMPEG=0`) |
 
-## Cross-Platform Builds (Linux, macOS, Windows & Raspberry Pi)
+---
 
-Notflix builds natively on **Linux** (`x86_64` and `aarch64` / Raspberry Pi 64-bit), **macOS** (Apple Silicon `aarch64` & Intel `x86_64`), and **Windows** (`x86_64-pc-windows-msvc`):
+## Cross-Platform Builds
 
-```bash
-cargo build --release --bins
-```
+Notflix builds natively and is verified in CI across:
 
-GitHub Actions automatically tests and compiles release binaries for `notflix` and `notflix-server` (including `notflix-server-linux-aarch64` for 64-bit Raspberry Pi) on every push to `main` and on version tags (`.github/workflows/ci.yml` and `.github/workflows/release.yml`).
+- **Linux**: `x86_64` (`notflix` & `notflix-server`) and `aarch64` / 64-bit Raspberry Pi (`notflix-server`)
+- **macOS**: Apple Silicon `aarch64` and Intel `x86_64` (`notflix` & `notflix-server`)
+- **Windows**: `x86_64-pc-windows-msvc` (`notflix.exe` & `notflix-server.exe`)
+
+GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) runs formatting, Clippy, tests, and publishes a new GitHub Release on every push to `main` and on `v*` tags.
+
+---
 
 ## Keyboard Shortcuts (Watch View)
 
-- `Space` / `K` — Play / Pause
-- `←` / `→` — Seek backward / forward 10 seconds
-- `S` — Skip Intro (when active)
-- `C` — Toggle / cycle Subtitles
-- `M` — Mute / Unmute
-- `N` — Next episode (`current.next`)
-- `P` — Previous episode (`current.prev`)
-- `R` — Restart current episode from `0:00`
-- `F` — Toggle fullscreen (keeps Skip Intro and Up Next overlays visible)
+| Key | Action |
+| --- | --- |
+| <kbd>Space</kbd> / <kbd>K</kbd> | Play / Pause |
+| <kbd>←</kbd> / <kbd>→</kbd> | Seek backward / forward 10 seconds |
+| <kbd>S</kbd> | Skip Intro (when active) |
+| <kbd>C</kbd> | Cycle Subtitles / Off |
+| <kbd>M</kbd> | Mute / Unmute |
+| <kbd>N</kbd> | Next episode (`current.next`) |
+| <kbd>P</kbd> | Previous episode (`current.prev`) |
+| <kbd>R</kbd> | Restart episode from `0:00` |
+| <kbd>F</kbd> | Toggle fullscreen (keeps Skip Intro & Up Next visible) |
 
-## Running Tests & Lints
+---
+
+## Development & Testing
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+# JavaScript ES-module syntax check
+for f in static/app.js static/js/*.js; do node --input-type=module --check < "$f" || exit 1; done
+
+# Formatting, lints, and full Rust test suite
 cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
+
+See **[AGENTS.md](AGENTS.md)** for the full architecture map, REST API reference, and contributor invariants.
+
+---
 
 ## Security Note
 
-- **`notflix`** is designed as a **local personal media player** bound to `127.0.0.1` by default with no authentication. Never expose `notflix --host 0.0.0.0` directly to an untrusted network.
-- **`notflix-server`** is designed for multi-user network hosting with Argon2id password hashing, `HttpOnly` session cookies, login rate limiting, and `--media-root` path jailing. Always serve it behind HTTPS (e.g. Tailscale Serve or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
+- **`notflix`** is a **local personal media player** bound to `127.0.0.1` by default without authentication. Never expose `notflix --host 0.0.0.0` directly on an untrusted network.
+- **`notflix-server`** enforces Argon2id password & passcode hashing, `HttpOnly; SameSite=Lax` session cookies, IP login/signup rate limiting, and `--media-root` path jailing. Always serve it over HTTPS (e.g., Tailscale Serve/Funnel or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
 
 ## License
 

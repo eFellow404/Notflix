@@ -1,13 +1,30 @@
 # Notflix Server Guide (`notflix-server`)
 
-`notflix-server` is a dedicated, headless multi-user web server executable built from the same codebase as Notflix. It leaves the normal local `notflix` player completely untouched while letting you host a private TV & Movie streaming website (for example on a Raspberry Pi or home server) that you and your friends can access from any browser with a username and password.
+`notflix-server` is a dedicated, headless multi-user web server executable built from the same codebase as [Notflix](README.md). It leaves the local single-user `notflix` player completely untouched while letting you host a private TV & Movie streaming website—such as on a Raspberry Pi or home server—that you and your friends can access from any browser.
 
-Once signed in, the web interface is **identical** to local Notflix—same layout, cinema player, subtitles, audio remuxing, and keyboard shortcuts—plus:
+Once signed in, the interface is **identical** to local Notflix (same layout, cinema player, hover scrub-bar previews, subtitles, audio remuxing, and keyboard shortcuts), plus:
 
-- **Per-user accounts & watch progress**: Everyone gets their own Continue Watching strip, resume timestamps, watched flags, and watch-history export/import.
-- **Browser TV Show & Movie uploads**: Any authorized user can upload movies, episodes, subtitles (`.srt`/`.vtt`), posters, or entire TV show folders (`Season 1/`, `Subs/`, etc.) directly from their device using resumable 4 MiB chunked uploads.
-- **Shared by default + Private toggle**: Uploaded TV shows and movies are shared with everyone on the server by default, or can be marked **Private** (visible only to the uploader). Only the uploader or an admin can edit, add episodes to, or delete an upload.
-- **Shared server invite passcode**: Set one invite passcode so friends can register their own username and password without manual admin setup (and rotate or disable it anytime).
+- **Per-user accounts & watch progress**: Independent Continue Watching strip, resume timestamps, watched flags, and personal JSON watch-history export/import.
+- **Browser TV Show & Movie uploads**: Any authorized user can upload movies, episodes, `.srt`/`.vtt` subtitles, posters, or full TV show folders (`Season 1/`, `Subs/`, etc.) straight from their device using resumable 4 MiB chunked streaming.
+- **Shared by default + Private toggle**: Uploaded TV shows and movies are shared with everyone on the server by default, or can be set to **Private** (visible only to the uploader). Only the uploader or an admin can edit, append episodes to, or delete an upload.
+- **Shared server invite passcode**: Set one invite passcode so friends can register their own username and password without manual admin provisioning.
+
+**Jump to:** [Architecture](#architecture-overview) · [1. Install](#1-getting-notflix-server) · [2. Quick Start](#2-quick-start--first-run-setup) · [3. Raspberry Pi & Uni Wi-Fi](#3-raspberry-pi--university--shared-wi-fi-setup) · [4. Daily Usage](#4-using-the-server-daily-workflow) · [5. CLI Admin](#5-headless-cli-administration) · [6. Flags & Env Vars](#6-cli-flags--environment-variables-reference) · [7. Storage & Backups](#7-storage-layout-backups--upgrades) · [8. Troubleshooting](#8-troubleshooting)
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Browser["Browser Clients (Laptop / Phone / Tablet)"] -->|HTTPS| Proxy["Tailscale Serve / Funnel or Caddy / Nginx"]
+    Proxy -->|"HTTP on 127.0.0.1:8080 (--trust-proxy)"| Server["notflix-server"]
+    Server --> DB["SQLite WAL (notflix-server.db)"]
+    Server --> Media["--media-root (tv / movies / .uploads)"]
+    Server --> Workers["Bounded FFmpeg Workers (intros / sprites / previews / remux)"]
+```
+
+- **Resource-safe on Raspberry Pi**: Background `IntroJobManager` (1 show scan at a time), `StoryboardManager` (1 sprite sheet at a time), and on-demand frame previews (max 2 concurrent) are semaphore-bounded so video playback never stalls.
 
 ---
 
@@ -15,17 +32,17 @@ Once signed in, the web interface is **identical** to local Notflix—same layou
 
 ### Option A: Download a Prebuilt Binary (Recommended)
 
-Grab the matching binary from [GitHub Releases](../../releases/latest):
+Grab the matching binary from [GitHub Releases](https://github.com/eFellow404/Notflix/releases/latest):
 
 | Platform | Asset |
 | --- | --- |
 | **Raspberry Pi (64-bit OS / ARM64)** | `notflix-server-linux-aarch64` |
-| **Linux (x86_64)** | `notflix-server-linux-x86_64` |
+| **Linux (`x86_64`)** | `notflix-server-linux-x86_64` |
 | **macOS (Apple Silicon)** | `notflix-server-macos-aarch64` |
 | **macOS (Intel)** | `notflix-server-macos-x86_64` |
-| **Windows (x86_64)** | `notflix-server-windows-x86_64.exe` |
+| **Windows (`x86_64`)** | `notflix-server-windows-x86_64.exe` |
 
-Make it executable on Linux/macOS:
+Install on Linux / macOS:
 
 ```bash
 chmod +x notflix-server-linux-aarch64
@@ -40,16 +57,17 @@ Requires **Rust 1.80+** (`rustup` / `cargo`). No external database or OpenSSL li
 git clone https://github.com/eFellow404/Notflix.git
 cd Notflix
 cargo build --release --bin notflix-server
-# Binary is at ./target/release/notflix-server
+# Output binary: ./target/release/notflix-server
 ```
 
-> **Tip (`ffmpeg`):** Installing system `ffmpeg` (e.g. `sudo apt install -y ffmpeg` on Raspberry Pi/Linux) enables instant audio track probing, on-the-fly AAC audio remuxing for DVD rips (AC3/DTS/TrueHD), episode thumbnails, and automatic server-side audio/visual intro & outro detection. If `ffmpeg` isn't installed, `notflix-server` will also attempt to download it automatically into `~/.notflix/bin/` (disable with `--no-ffmpeg-download`).
+> [!TIP]
+> Installing system `ffmpeg` (e.g. `sudo apt install -y ffmpeg` on Raspberry Pi OS / Debian / Ubuntu) provides instant audio track probing, on-the-fly AAC audio remuxing for DVD rips (AC3/DTS/TrueHD), episode thumbnails, hover scrub-bar previews, and server-side intro/outro detection. If `ffmpeg` isn't on `PATH`, `notflix-server` automatically downloads static binaries into `<db_dir>/bin` in the background (disable with `--no-ffmpeg-download`).
 
 ---
 
 ## 2. Quick Start & First-Run Setup
 
-1. Create a folder for uploaded and server media (for example on an external USB drive or SSD):
+1. Create a folder for uploaded and server media (for example on an external USB SSD):
 
    ```bash
    mkdir -p /mnt/shows
@@ -66,41 +84,39 @@ cargo build --release --bin notflix-server
    ```
 
 3. Open the server URL in your browser. On the very first visit (when no users exist yet), Notflix displays the **Set Up Server Admin** screen:
-   - Choose your **admin username** and **password** (at least 6 characters).
-   - Set a **Server Invite Passcode** (optional—leave blank to disable self-registration, or set a passcode you can share with friends).
-   - Click **Create Admin Account**—you are signed in automatically and taken straight into the Notflix library.
+   - Choose your **admin username** (`2–32` chars: `a-z`, `0-9`, `_`, `-`, `.`) and **password** (`6–128` chars).
+   - Set an optional **Server Invite Passcode** (leave blank to disable self-registration, or set a passcode you can share with friends).
+   - Click **Create Admin Account**—you are signed in immediately and taken to the library.
 
 ---
 
 ## 3. Raspberry Pi & University / Shared Wi-Fi Setup
 
-If you are hosting `notflix-server` on a **Raspberry Pi on university Wi-Fi** (or any shared network):
-
-- Campus Wi-Fi usually enables **client/AP isolation** (blocking direct local IP connections between devices) and shares the network with strangers.
-- Always keep `notflix-server` bound to **`127.0.0.1`** and expose it over **HTTPS** with **Tailscale** so traffic is end-to-end encrypted and punches cleanly through campus Wi-Fi isolation.
+On university Wi-Fi (or any shared network), client/AP isolation usually blocks direct local IP traffic between devices and unencrypted HTTP is unsafe on shared airwaves. Keeping `notflix-server` bound to `127.0.0.1` behind **Tailscale** gives you end-to-end encrypted HTTPS and punches cleanly through campus Wi-Fi isolation.
 
 ### Step 1: Prepare the Raspberry Pi
 
-1. Use **64-bit Raspberry Pi OS** (`aarch64`).
-2. Mount your USB drive/SSD persistently in `/etc/fstab` (e.g. at `/mnt/shows`) and make sure your user owns it:
+1. Flash **64-bit Raspberry Pi OS** (`aarch64`).
+2. Mount your external drive persistently in `/etc/fstab` (e.g. at `/mnt/shows`) and ensure your user owns it:
+
    ```bash
    sudo chown -R "$USER:$USER" /mnt/shows
    ```
+
 3. Install `ffmpeg` (recommended) and `ufw`:
+
    ```bash
    sudo apt update && sudo apt install -y ffmpeg ufw
    ```
 
 ### Step 2: Install Tailscale & Lock Down the Firewall
 
-Install Tailscale on the Raspberry Pi:
-
 ```bash
 curl -fsSL https://tailscale.com/install.sh | sh
 sudo tailscale up
 ```
 
-Block all incoming connections on the campus Wi-Fi interface and allow traffic **only** over Tailscale:
+Block all incoming traffic on campus Wi-Fi and allow incoming connections **only** over `tailscale0`:
 
 ```bash
 sudo ufw default deny incoming
@@ -135,37 +151,35 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Enable and start the service:
+Enable, start, and inspect logs:
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now notflix-server
 sudo systemctl status notflix-server
-```
-
-View live logs anytime with:
-
-```bash
 journalctl -u notflix-server -f
 ```
 
 ### Step 4: Expose Over HTTPS with Tailscale
 
-Choose one of two Tailscale options depending on who is connecting:
-
 - **Option A — Private to your Tailnet (Recommended for personal use or friends in your Tailnet):**
+
   ```bash
   sudo tailscale serve --bg 8080
   ```
-  Tailscale prints a private HTTPS URL like `https://raspberrypi.tailnet-xxxx.ts.net`. Only devices signed into your Tailscale network can reach it, and `--trust-proxy` ensures session cookies automatically get the `Secure` flag.
 
-- **Option B — Public HTTPS URL (for friends who don't have Tailscale installed):**
+  Only devices logged into your Tailscale network can reach the printed `https://<host>.<tailnet>.ts.net` URL, and `--trust-proxy` ensures session cookies automatically receive the `Secure` attribute.
+
+- **Option B — Public HTTPS URL (for friends without Tailscale installed):**
+
   ```bash
   sudo tailscale funnel --bg 8080
   ```
-  This gives you a standard HTTPS URL reachable from any browser on any device. Because `notflix-server` requires Argon2id passwords, enforces IP login/signup rate limiting, and jails uploads/browsing inside `--media-root`, use a strong admin password and a non-guessable invite passcode before enabling Funnel.
 
-> **Alternative:** If you host on a VPS or home server with your own domain, put `notflix-server --host 127.0.0.1 --port 8080 --trust-proxy` behind **Caddy** or **Nginx** with TLS.
+> [!WARNING]
+> `tailscale funnel` exposes the login page to the public internet. Although `notflix-server` uses Argon2id password hashing, IP rate limiting (8 failed attempts / 5 min), and `--media-root` jailing, always set a strong admin password and a high-entropy invite passcode (or disable public registration after your friends sign up) before enabling Funnel.
+
+> **Alternative:** On a VPS or home server with your own domain, put `notflix-server --host 127.0.0.1 --port 8080 --trust-proxy` behind **Caddy** or **Nginx** with TLS.
 
 ---
 
@@ -173,63 +187,57 @@ Choose one of two Tailscale options depending on who is connecting:
 
 ### Signing Up & Logging In
 - Share your server's HTTPS URL and **invite passcode** with friends.
-- They open the URL in any browser, click **Create Account**, enter their chosen username, password, and the invite passcode, and they're in.
-- Sessions stay signed in for **30 days** via an `HttpOnly; SameSite=Lax` cookie (`Secure` over HTTPS).
+- They click **Create Account**, pick a username and password, enter the invite passcode, and start watching immediately.
+- Sessions stay signed in for **30 days** via an `HttpOnly; SameSite=Lax` cookie (`Secure` automatically over HTTPS).
 
 ### Uploading TV Shows & Movies
 1. Click **`+ Add Media`** in the top-right corner.
 2. Choose **Movie** or **TV Show**:
    - **Movie:** Enter the title and drop/select your video file (plus optional `.srt`/`.vtt` subtitles and a poster image).
-   - **TV Show (New):** Enter the show title (auto-filled when selecting a folder) and click **Choose Folder** to upload an entire show directory—`Season 1/`, `Disc 1/`, `Subs/`, and `poster.jpg` subfolders are preserved automatically for Notflix's episode sorter.
+   - **TV Show (New):** Click **Choose Folder** (title auto-fills from folder name) to upload an entire directory—`Season 1/`, `Disc 1/`, `Subs/`, and `poster.jpg` are preserved automatically for Notflix's episode sorter.
    - **TV Show (Add to Existing):** Pick any TV show you own to append new episodes or subtitles.
 3. Choose visibility:
-   - **Shared** (default) — everyone with an account on the server can watch it (each with their own progress).
-   - **Private** — only visible to you (shown with a subtle lock badge on your library card).
-4. Click **Start Upload**. Large files stream in 4 MiB chunks with automatic retries on Wi-Fi hiccups, live speed/ETA display, and a Cancel button.
+   - **Shared** *(default)* — all authorized users can watch (each with independent resume progress).
+   - **Private** — visible only to you (shown with a lock badge on your library card).
+4. Click **Start Upload**. Files stream in 4 MiB chunks straight to disk with automatic retries, speed/ETA display, and cancellation.
 
-> **Admins** also see a **Server Folder** tab inside `+ Add Media` to import existing folders already sitting on the Raspberry Pi inside `--media-root` without re-uploading them.
+> **Admins** also see a **Server Folder** tab inside `+ Add Media` to import folders already sitting inside `--media-root` without re-uploading them.
 
-> **Automatic Intro & Outro Detection:** After a TV show is uploaded or added, intro & outro detection runs automatically in the background on the server (with zero browser video scanning), showing live progress in the player and enabling **Skip Intro** and **Up Next** for all viewers.
+### Automatic Intros, Outros & Hover Previews
+- When a TV show with 2+ episodes is uploaded, added, or rescanned, the server automatically queues a background intro & outro detection scan (chapters → 8 kHz spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) with live progress in the player.
+- Hovering over the video seekbar shows instant frame previews and generates a cached `160×90` sprite-sheet storyboard per episode for smooth scrubbing.
 
-### Managing Your Uploads
-- Click the **Rename / Edit** icon on any show or movie you own to rename it or switch its visibility between **Shared** and **Private**.
-- Deleting a browser-uploaded show/movie removes both the database entry and its uploaded files under `--media-root/{tv|movies}/` so disk space is reclaimed automatically. Deleting an admin-imported server folder only removes it from the database and leaves the original folder untouched on disk.
-
-### Account & Admin Panel
-Click your **username** pill in the top-right corner to:
-- View your storage usage & quota
-- Change your password or sign out
-- *(Admins only)* Open the **Admin** tab to:
-  - Toggle self-registration on/off or rotate the shared invite passcode
-  - Set a default per-user storage quota (in GiB) and view free server disk space
-  - Create users, reset passwords, promote/demote roles, edit per-user quotas, or delete accounts
+### Managing Uploads & Account Settings
+- **Rename / Change Visibility:** Click the edit icon on any show or movie you own to rename it or toggle **Shared** / **Private**.
+- **Delete:** Deleting a browser-uploaded show/movie removes both the database entry and its files under `--media-root/{tv|movies}/` to reclaim disk space; deleting an admin-imported server folder only removes it from the database.
+- **Account & Admin Panel:** Click your **username** pill in the top-right corner to view your storage usage/quota, change your password, sign out, or *(admins only)* open the **Admin** tab to manage users, per-user quotas, default quotas, and the invite passcode.
 
 ---
 
 ## 5. Headless CLI Administration
 
-You can also manage accounts and the invite passcode directly from the terminal on your server (useful for headless setup or recovering a forgotten admin password):
+Manage accounts and the shared invite passcode directly on the server machine (helpful for headless provisioning or admin password recovery):
 
 ```bash
-# Create users (prompts for password if --password is omitted)
+# Create accounts (prompts on stdin if --password is omitted)
 notflix-server user add alice --admin
 notflix-server user add bob --quota-gb 50
 
-# List all users, roles, storage usage, and quotas
+# List users, roles, used storage, and quotas
 notflix-server user list
 
 # Reset a user's password
 notflix-server user passwd alice
 
-# Delete a user (cannot delete the last remaining admin)
+# Delete an account (protected against deleting the last remaining admin)
 notflix-server user delete bob
 
-# Set/rotate or disable the shared signup invite passcode
+# Rotate or disable the shared signup invite passcode
 notflix-server passcode set my-secret-invite-code
 notflix-server passcode disable
 ```
 
-> Pass `--db /path/to/notflix-server.db` before the subcommand if you run the server with a custom database path.
+> Pass `--db /path/to/notflix-server.db` before or after the subcommand (e.g. `notflix-server --db /mnt/notflix-server.db user list`) when using a custom database path.
 
 ---
 
@@ -241,11 +249,11 @@ notflix-server passcode disable
 | --- | --- | --- |
 | `--host <HOST>` | `127.0.0.1` | Bind address (keep `127.0.0.1` behind Tailscale Serve / reverse proxy) |
 | `--port <PORT>` | `8080` | HTTP listen port |
-| `--db <PATH>` | `~/.local/share/notflix/notflix-server.db` | SQLite database path (separate from local `notflix.db`) |
+| `--db <PATH>` | `~/.local/share/notflix/notflix-server.db` *(Unix)* / `%LOCALAPPDATA%\notflix\notflix-server.db` *(Windows)* | SQLite database file path |
 | `--media-root <DIR>` | `<db_dir>/media` | Root directory jailing all browser uploads and admin folder browsing |
 | `--signup-passcode <CODE>` | *(unset)* | Sets and enables the shared invite passcode on startup |
-| `--min-free-gb <N>` | `2.0` | Minimum free disk space (GiB) kept reserved; refuses uploads if below |
-| `--default-quota-gb <N>` | *(unlimited)* | Default per-user upload quota in GiB (stored if no DB default is set) |
+| `--min-free-gb <N>` | `2.0` | Minimum free disk space (GiB) reserved on `--media-root` before refusing uploads |
+| `--default-quota-gb <N>` | *(unlimited)* | Default per-user upload quota in GiB (stored if no DB default quota is set) |
 | `--trust-proxy` | `false` | Honor `X-Forwarded-Proto`, `Forwarded`, and `X-Forwarded-For` from reverse proxies |
 | `--static-dir <DIR>` | *(embedded)* | Serve frontend assets from disk instead of the embedded bundle |
 | `--quiet` | `false` | Suppress HTTP request logs |
@@ -259,25 +267,50 @@ notflix-server passcode disable
 | `NOTFLIX_SIGNUP_PASSCODE` | Set/update the shared signup invite passcode on startup |
 | `NOTFLIX_AUTO_FFMPEG=0` | Disable automatic first-run `ffmpeg`/`ffprobe` download |
 | `NOTFLIX_FFMPEG_PATH` / `NOTFLIX_FFPROBE_PATH` | Explicit paths to `ffmpeg` and `ffprobe` binaries |
-| `NOTFLIX_FFMPEG_DIR` | Override managed `ffmpeg`/`ffprobe` binary directory |
+| `NOTFLIX_FFMPEG_DIR` | Override managed `ffmpeg`/`ffprobe` binary directory (defaults to `<db_dir>/bin`) |
+| `NOTFLIX_FFMPEG_BASE_URL` | Override base download URL for managed `ffmpeg`/`ffprobe` binaries |
 
 ---
 
-## 7. Storage Layout & Troubleshooting
+## 7. Storage Layout, Backups & Upgrades
 
-### Directory Layout under `--media-root`
+### Directory Layout
 
 ```text
 <media-root>/
-  .uploads/        # Temporary chunked .part files (stale files >24h auto-cleaned on startup)
-  tv/              # Browser-uploaded TV shows (preserving Season/Disc/Subs subfolders)
-  movies/          # Browser-uploaded movies (video + optional subtitles & poster)
+  .uploads/        # Staging 4 MiB chunked .part files (stale files >24h cleaned on startup)
+  tv/              # Uploaded TV shows (preserving Season/Disc/Subs subfolders)
+  movies/          # Uploaded movies (video + optional subtitles & poster)
+
+<db_dir>/
+  notflix-server.db       # SQLite WAL database (users, sessions, shows, per-user progress)
+  bin/                    # Managed ffmpeg/ffprobe binaries (if auto-downloaded)
+  thumbs/                 # Cached episode thumbnails & thumbs/sprites/ hover storyboards
 ```
 
-### Troubleshooting
+### Safe SQLite Backup & Binary Upgrade
 
-- **Uploads rejected with `507 Insufficient Storage`:** Free disk space on `--media-root` would drop below `--min-free-gb` (default `2 GiB`). Free up space or adjust `--min-free-gb`.
-- **Uploads rejected with `413 Payload Too Large`:** The upload exceeds the user's configured storage quota. An admin can raise or clear the user's quota (`0` = unlimited) in **Account → Admin** or via CLI.
-- **Slow streaming on university Wi-Fi:** Run `tailscale status` on your laptop while streaming. `direct` means traffic flows straight across campus Wi-Fi; `relay` means campus firewall blocked UDP hole-punching and Tailscale fell back to an encrypted DERP relay (normally fine for DVD rips and 1080p, slower for very high-bitrate files).
-- **No audio on DVD rips (AC3/DTS/TrueHD):** Ensure `ffmpeg` and `ffprobe` are installed (`sudo apt install ffmpeg`). Notflix will detect incompatible audio codecs and offer **Fix Audio (Remux)**, copying video losslessly (`-c:v copy`) while transcoding only audio to stereo AAC—light enough for a Raspberry Pi 3/4/5.
-- **Locked out of admin account:** Run `notflix-server user passwd <admin-username>` directly on the server machine to reset the password.
+Back up the live SQLite WAL database safely using SQLite's online `.backup` (or `sqlite3` CLI):
+
+```bash
+sqlite3 ~/.local/share/notflix/notflix-server.db ".backup '/mnt/shows/notflix-server.backup.db'"
+```
+
+To upgrade `notflix-server` on a Raspberry Pi, replace `/usr/local/bin/notflix-server` with the new release binary and restart the service:
+
+```bash
+sudo systemctl restart notflix-server
+```
+
+---
+
+## 8. Troubleshooting
+
+| Symptom | Cause & Fix |
+| --- | --- |
+| **Upload fails with `507 Insufficient Storage`** | Free space on `--media-root` would drop below `--min-free-gb` (default `2 GiB`). Free disk space or lower `--min-free-gb`. |
+| **Upload fails with `413 Payload Too Large`** | Upload exceeds the user's storage quota. Raise or clear the quota (`0` = unlimited) in **Account → Admin** or with `notflix-server user add/admin`. |
+| **Slow playback on university Wi-Fi** | Run `tailscale status` on your laptop while streaming. `direct` is peer-to-peer over campus Wi-Fi; `relay` means campus firewall blocked UDP hole-punching and Tailscale routed via an encrypted DERP relay. |
+| **No audio on DVD rips (AC3 / DTS / TrueHD)** | Ensure `ffmpeg` and `ffprobe` are installed (`sudo apt install -y ffmpeg`). Notflix detects incompatible codecs and offers **Fix Audio (Remux)**, copying video losslessly (`-c:v copy`) while transcoding audio to stereo AAC. |
+| **No hover scrub-bar previews** | Requires `ffmpeg` to extract frames and generate sprites. Install system `ffmpeg` or check `GET /api/health` for `ffmpeg_available: true`. |
+| **Locked out of admin account** | Run `notflix-server user passwd <admin-username>` directly in the server's terminal to reset the password. |

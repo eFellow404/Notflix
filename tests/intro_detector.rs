@@ -13,10 +13,11 @@ use notflix::chapters as chapters_mod;
 use notflix::intro_detector::{
     self as detector_mod, build_fingerprint, detect_intro_from_chapters,
     detect_outro_from_chapters, detect_show_intros_server, detect_show_outros_server,
-    detect_show_server, discover_intro_template_default, extract_audio_analysis_from_pcm,
-    extract_audio_fingerprint_from_pcm, extract_mkv_chapters, extract_mp4_chapters,
-    extract_visual_fingerprint_from_rgb24, find_shared_intros_default, find_shared_outros,
-    guard_span_with_subtitles, is_outro_chapter_title, match_episodes_against_template,
+    detect_show_server, detect_show_server_with_callbacks, discover_intro_template_default,
+    discover_outro_template, extract_audio_analysis_from_pcm, extract_audio_fingerprint_from_pcm,
+    extract_mkv_chapters, extract_mp4_chapters, extract_visual_fingerprint_from_rgb24,
+    find_shared_intros_default, find_shared_outros, guard_span_with_subtitles,
+    is_outro_chapter_title, match_episodes_against_template, match_outros_against_template,
     parse_vtt_cues, refine_span_with_episode_subtitles, snap_span_to_silence, ChapterMarker,
     IntroSpan, ServerEpisodeInput, DEFAULT_AUDIO_STEP_SEC, HIGH_RES_AUDIO_SAMPLE_RATE,
     VISUAL_FRAME_BYTES, VISUAL_HEIGHT, VISUAL_WIDTH,
@@ -1519,4 +1520,117 @@ fn per_season_detection_handles_different_themes_per_season() {
     let single_report = detect_show_server(&single, false, 1, |_| {});
     assert_eq!(single_report.method, "insufficient_episodes");
     assert!(single_report.intros.is_empty());
+}
+
+#[test]
+fn discover_outro_template_and_extrapolate_to_remaining_episodes() {
+    let mut rng = Rng::new(7777);
+    let step = 1.0;
+    let outro_template: Vec<Vec<f64>> = (0..36).map(|_| rand_vec(&mut rng, 48)).collect();
+
+    let ref_cases = [
+        ("ep1", 1300.0_f64, 95usize),
+        ("ep2", 1350.0_f64, 110usize),
+        ("ep3", 1280.0_f64, 88usize),
+    ];
+    let ref_fps: Vec<_> = ref_cases
+        .iter()
+        .map(|&(id, dur, tail_off)| {
+            let raw = make_episode_vectors(&mut rng, 180, 48, Some(&outro_template), tail_off, 6.0);
+            build_fingerprint(id, step, &raw, None, dur, "audio", 8.0)
+        })
+        .collect();
+
+    let tmpl = discover_outro_template(&ref_fps).expect("should discover outro template");
+
+    let rem_cases = [("ep4", 1420.0_f64, 102usize), ("ep5", 1260.0_f64, 120usize)];
+    let rem_fps: Vec<_> = rem_cases
+        .iter()
+        .map(|&(id, dur, tail_off)| {
+            let raw = make_episode_vectors(&mut rng, 180, 48, Some(&outro_template), tail_off, 6.0);
+            build_fingerprint(id, step, &raw, None, dur, "audio", 8.0)
+        })
+        .collect();
+
+    let mut all_fps = ref_fps;
+    all_fps.extend(rem_fps);
+    let detected = match_outros_against_template(&all_fps, &tmpl);
+    assert_eq!(detected.len(), 5);
+    for &(id, dur, tail_off) in ref_cases.iter().chain(rem_cases.iter()) {
+        let span = &detected[id];
+        let expected_start = (dur - 180.0) + (tail_off as f64) * step;
+        let expected_end = expected_start + 36.0 * step;
+        assert!((span.start_sec - expected_start).abs() <= 2.0);
+        assert!((span.end_sec - expected_end).abs() <= 2.0);
+    }
+
+    // Unrelated tail fingerprints return None
+    let unrelated: Vec<_> = ["u1", "u2", "u3"]
+        .iter()
+        .map(|&id| {
+            let raw = make_episode_vectors(&mut rng, 180, 48, None, 0, 5.0);
+            build_fingerprint(id, step, &raw, None, 1300.0, "audio", 8.0)
+        })
+        .collect();
+    assert!(discover_outro_template(&unrelated).is_none());
+}
+
+#[test]
+fn detect_show_server_with_callbacks_emits_batches_incrementally() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    let ep1 = base.join("S01E01.mkv");
+    let ep2 = base.join("S01E02.mkv");
+    for p in [&ep1, &ep2] {
+        fs::write(
+            p,
+            build_minimal_mkv_with_chapters(&[
+                (0.0, 20.0, "Cold Open"),
+                (20.0, 75.0, "Opening Credits"),
+                (75.0, 1140.0, "Episode"),
+                (1140.0, 1200.0, "End Credits"),
+            ]),
+        )
+        .expect("write mkv");
+    }
+
+    let inputs = vec![
+        ServerEpisodeInput {
+            id: "ep1".to_string(),
+            path: ep1,
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+        ServerEpisodeInput {
+            id: "ep2".to_string(),
+            path: ep2,
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+    ];
+
+    let mut batch_intros = std::collections::HashMap::new();
+    let mut batch_outros = std::collections::HashMap::new();
+    let report = detect_show_server_with_callbacks(
+        &inputs,
+        None,
+        false,
+        true,
+        1,
+        |_| {},
+        |intros, outros| {
+            for (k, v) in intros {
+                batch_intros.insert(k.clone(), v.clone());
+            }
+            for (k, v) in outros {
+                batch_outros.insert(k.clone(), v.clone());
+            }
+        },
+    );
+
+    assert_eq!(report.method, "chapters");
+    assert_eq!(batch_intros.len(), 2);
+    assert_eq!(batch_outros.len(), 2);
+    assert!((batch_intros["ep1"].start_sec - 20.0).abs() < 1e-6);
+    assert!((batch_outros["ep2"].start_sec - 1140.0).abs() < 1e-6);
 }

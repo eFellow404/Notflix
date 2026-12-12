@@ -9,17 +9,18 @@ use crate::chapters::{detect_intro_from_chapters, detect_outro_from_chapters, ex
 use crate::ffmpeg_bin::resolve_ffmpeg;
 
 use super::audio::{
-    extract_audio_analysis, extract_tail_audio_fingerprint, DEFAULT_AUDIO_SCAN_SEC,
-    DEFAULT_AUDIO_STEP_SEC,
+    extract_audio_analysis, extract_audio_analysis_window, extract_tail_audio_fingerprint,
+    DEFAULT_AUDIO_SCAN_SEC, DEFAULT_AUDIO_STEP_SEC,
 };
 use super::matching::{
-    discover_intro_template_default, find_shared_outros, match_episodes_against_template,
+    discover_intro_template_default, discover_outro_template, find_shared_outros,
+    match_episodes_against_template, match_outros_against_template,
 };
 use super::refine::{
     guard_span_with_subtitles, load_episode_subtitle_cues, snap_span_to_silence, SubtitleCue,
 };
 use super::visual::{extract_tail_visual_fingerprint, extract_visual_fingerprint};
-use super::{EpisodeFingerprint, IntroSpan};
+use super::{round2, EpisodeFingerprint, IntroSpan};
 
 const SHORT_EPISODE_CAP_MIN_DUR_SEC: f64 = 120.0;
 const SHORT_EPISODE_SCAN_FRACTION: f64 = 0.55;
@@ -31,6 +32,7 @@ const VISUAL_TAIL_STEP_SEC: f64 = 1.5;
 const MAX_REF_SAMPLE_COUNT: usize = 5;
 const MAX_REF_RETRY_COUNT: usize = 3;
 const REF_SAMPLING_THRESHOLD: usize = 6;
+const AUDIO_WINDOW_PAD_SEC: f64 = 75.0;
 const VISUAL_WINDOW_PAD_SEC: f64 = 60.0;
 
 /// Episode metadata input for [`detect_show_server`].
@@ -78,6 +80,22 @@ fn is_tail_eligible(ep: &ServerEpisodeInput, tail_scan_sec: f64) -> bool {
         && ep.duration_sec.is_finite()
         && ep.duration_sec >= 0.0
         && (ep.duration_sec == 0.0 || ep.duration_sec >= tail_scan_sec)
+}
+
+fn effective_tail_duration(ep: &ServerEpisodeInput, tail_scan_sec: f64) -> Option<f64> {
+    if !ep.path.exists() || !ep.duration_sec.is_finite() {
+        return None;
+    }
+    let dur = if ep.duration_sec > 0.0 {
+        ep.duration_sec
+    } else {
+        crate::media::probe_media_duration_sec(&ep.path)?
+    };
+    if dur.is_finite() && dur >= tail_scan_sec {
+        Some(dur)
+    } else {
+        None
+    }
 }
 
 fn evenly_spaced_indices(total: usize, count: usize) -> Vec<usize> {
@@ -131,7 +149,7 @@ where
         return Vec::new();
     }
 
-    let workers = max_workers.clamp(1, 4).min(total);
+    let workers = max_workers.max(1).min(total);
     if workers <= 1 {
         let mut out = Vec::with_capacity(total);
         for (idx, item) in items.iter().enumerate() {
@@ -212,20 +230,39 @@ fn group_episodes_by_season<'a>(
     buckets
 }
 
+type RmsEnvelopeMap = HashMap<String, (Vec<f64>, f64, f64)>;
+
 fn refine_and_insert_matches(
     matches: HashMap<String, IntroSpan>,
     ep_by_id: &HashMap<&str, &ServerEpisodeInput>,
-    rms_by_id: Option<&HashMap<String, (Vec<f64>, f64)>>,
+    rms_by_id: Option<&RmsEnvelopeMap>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
     dest: &mut HashMap<String, IntroSpan>,
-) -> usize {
-    let mut inserted = 0usize;
+) -> HashMap<String, IntroSpan> {
+    let mut inserted = HashMap::new();
     for (ep_id, span) in matches {
         if dest.contains_key(&ep_id) {
             continue;
         }
         let working = match rms_by_id.and_then(|m| m.get(&ep_id)) {
-            Some((rms_env, rms_step)) => snap_span_to_silence(&span, rms_env, *rms_step),
+            Some((rms_env, rms_step, rms_offset)) => {
+                let shifted = if *rms_offset > 0.0 {
+                    IntroSpan {
+                        start_sec: (span.start_sec - *rms_offset).max(0.0),
+                        end_sec: (span.end_sec - *rms_offset).max(0.0),
+                        confidence: span.confidence,
+                        source: span.source.clone(),
+                    }
+                } else {
+                    span
+                };
+                let mut snapped = snap_span_to_silence(&shifted, rms_env, *rms_step);
+                if *rms_offset > 0.0 {
+                    snapped.start_sec = round2(snapped.start_sec + *rms_offset);
+                    snapped.end_sec = round2(snapped.end_sec + *rms_offset);
+                }
+                snapped
+            }
             None => span,
         };
         let refined = ep_by_id.get(ep_id.as_str()).map_or_else(
@@ -240,8 +277,8 @@ fn refine_and_insert_matches(
                 }
             },
         );
-        dest.insert(ep_id, refined);
-        inserted += 1;
+        dest.insert(ep_id.clone(), refined.clone());
+        inserted.insert(ep_id, refined);
     }
     inserted
 }
@@ -251,7 +288,7 @@ fn extract_audio_batch<P>(
     max_workers: usize,
     phase: &str,
     on_progress: &mut P,
-    rms_by_id: &mut HashMap<String, (Vec<f64>, f64)>,
+    rms_by_id: &mut RmsEnvelopeMap,
     out_fps: &mut Vec<EpisodeFingerprint>,
 ) where
     P: FnMut(ServerScanProgress),
@@ -261,9 +298,10 @@ fn extract_audio_batch<P>(
         extract_audio_analysis(&ep.path, &ep.id, max_sec, DEFAULT_AUDIO_STEP_SEC)
     });
     for analysis in results.into_iter().flatten() {
+        let rms_off = analysis.fingerprint.offset_sec;
         rms_by_id.insert(
             analysis.fingerprint.episode_id.clone(),
-            (analysis.rms_envelope, analysis.rms_step_sec),
+            (analysis.rms_envelope, analysis.rms_step_sec, rms_off),
         );
         out_fps.push(analysis.fingerprint);
     }
@@ -276,7 +314,7 @@ fn detect_season_intros_audio<P>(
     on_progress: &mut P,
     intros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) -> bool
+) -> HashMap<String, IntroSpan>
 where
     P: FnMut(ServerScanProgress),
 {
@@ -287,7 +325,7 @@ where
     };
 
     let mut tried_indices: HashSet<usize> = ref_indices.iter().copied().collect();
-    let mut rms_by_id: HashMap<String, (Vec<f64>, f64)> = HashMap::new();
+    let mut rms_by_id: HashMap<String, (Vec<f64>, f64, f64)> = HashMap::new();
     let mut ref_fps: Vec<EpisodeFingerprint> = Vec::with_capacity(ref_indices.len());
 
     let initial_refs: Vec<&ServerEpisodeInput> =
@@ -325,7 +363,7 @@ where
     }
 
     let Some(tmpl) = template else {
-        return false;
+        return HashMap::new();
     };
 
     let remaining_eps: Vec<&ServerEpisodeInput> = season_eps
@@ -334,24 +372,84 @@ where
         .filter(|ep| !rms_by_id.contains_key(&ep.id) && !intros.contains_key(&ep.id))
         .collect();
 
-    let mut target_fps: Vec<EpisodeFingerprint> = ref_fps
-        .into_iter()
-        .filter(|fp| !intros.contains_key(&fp.episode_id))
-        .collect();
+    let mut matched = match_episodes_against_template(&ref_fps, &tmpl);
 
     if !remaining_eps.is_empty() {
-        extract_audio_batch(
-            &remaining_eps,
-            max_workers,
-            "audio_match",
-            on_progress,
-            &mut rms_by_id,
-            &mut target_fps,
-        );
+        let mut ref_starts: Vec<f64> = matched.values().map(|s| s.start_sec).collect();
+        if ref_starts.is_empty() {
+            let mut rem_fps = Vec::new();
+            extract_audio_batch(
+                &remaining_eps,
+                max_workers,
+                "audio_match",
+                on_progress,
+                &mut rms_by_id,
+                &mut rem_fps,
+            );
+            matched.extend(match_episodes_against_template(&rem_fps, &tmpl));
+        } else {
+            ref_starts.sort_by(f64::total_cmp);
+            let median_start = ref_starts[ref_starts.len() / 2];
+            let tmpl_dur = (tmpl.vectors.len() as f64) * tmpl.step_sec;
+
+            let rem_results = parallel_map_with_progress(
+                &remaining_eps,
+                max_workers,
+                "audio_match",
+                on_progress,
+                |ep| {
+                    let max_sec = intro_scan_max_sec(ep.duration_sec);
+                    let win_start = (median_start - AUDIO_WINDOW_PAD_SEC).max(0.0);
+                    let win_len = (tmpl_dur + 2.0 * AUDIO_WINDOW_PAD_SEC)
+                        .min((max_sec - win_start).max(tmpl_dur + 30.0));
+
+                    if win_start > 0.0 || win_len < max_sec - 30.0 {
+                        if let Some(win_analysis) = extract_audio_analysis_window(
+                            &ep.path,
+                            &ep.id,
+                            win_start,
+                            win_len,
+                            DEFAULT_AUDIO_STEP_SEC,
+                        ) {
+                            let win_off = win_analysis.fingerprint.offset_sec;
+                            if let Some(span) =
+                                match_episodes_against_template(&[win_analysis.fingerprint], &tmpl)
+                                    .remove(&ep.id)
+                            {
+                                return Some((
+                                    ep.id.clone(),
+                                    span,
+                                    win_analysis.rms_envelope,
+                                    win_analysis.rms_step_sec,
+                                    win_off,
+                                ));
+                            }
+                        }
+                    }
+
+                    let full_analysis =
+                        extract_audio_analysis(&ep.path, &ep.id, max_sec, DEFAULT_AUDIO_STEP_SEC)?;
+                    let full_off = full_analysis.fingerprint.offset_sec;
+                    let span = match_episodes_against_template(&[full_analysis.fingerprint], &tmpl)
+                        .remove(&ep.id)?;
+                    Some((
+                        ep.id.clone(),
+                        span,
+                        full_analysis.rms_envelope,
+                        full_analysis.rms_step_sec,
+                        full_off,
+                    ))
+                },
+            );
+
+            for (ep_id, span, rms_env, rms_step, rms_off) in rem_results.into_iter().flatten() {
+                rms_by_id.insert(ep_id.clone(), (rms_env, rms_step, rms_off));
+                matched.insert(ep_id, span);
+            }
+        }
     }
 
-    let matched = match_episodes_against_template(&target_fps, &tmpl);
-    refine_and_insert_matches(matched, ep_by_id, Some(&rms_by_id), sub_cache, intros) > 0
+    refine_and_insert_matches(matched, ep_by_id, Some(&rms_by_id), sub_cache, intros)
 }
 
 fn detect_season_intros_visual<P>(
@@ -361,7 +459,7 @@ fn detect_season_intros_visual<P>(
     on_progress: &mut P,
     intros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) -> bool
+) -> HashMap<String, IntroSpan>
 where
     P: FnMut(ServerScanProgress),
 {
@@ -387,12 +485,12 @@ where
         .collect();
 
     let Some(tmpl) = discover_intro_template_default(&ref_fps) else {
-        return false;
+        return HashMap::new();
     };
 
     let mut matched = match_episodes_against_template(&ref_fps, &tmpl);
     if matched.is_empty() {
-        return false;
+        return HashMap::new();
     }
 
     let mut ref_starts: Vec<f64> = matched.values().map(|s| s.start_sec).collect();
@@ -459,7 +557,7 @@ where
         }
     }
 
-    refine_and_insert_matches(matched, ep_by_id, None, sub_cache, intros) > 0
+    refine_and_insert_matches(matched, ep_by_id, None, sub_cache, intros)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -473,7 +571,7 @@ fn detect_season_outros_pass<P, F>(
     extract_fn: F,
     outros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) -> usize
+) -> HashMap<String, IntroSpan>
 where
     P: FnMut(ServerScanProgress),
     F: Fn(&ServerEpisodeInput) -> Option<EpisodeFingerprint> + Sync,
@@ -484,25 +582,64 @@ where
         .filter(|ep| is_tail_eligible(ep, tail_scan_sec))
         .collect();
     if eligible.len() < 2 {
-        return 0;
+        return HashMap::new();
     }
 
-    let tail_fps: Vec<EpisodeFingerprint> =
-        parallel_map_with_progress(&eligible, max_workers, phase, on_progress, |ep| {
-            extract_fn(ep)
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+    let matches = if eligible.len() > REF_SAMPLING_THRESHOLD {
+        let ref_indices = evenly_spaced_indices(eligible.len(), MAX_REF_SAMPLE_COUNT);
+        let ref_set: HashSet<usize> = ref_indices.iter().copied().collect();
+        let ref_eps: Vec<&ServerEpisodeInput> =
+            ref_indices.iter().map(|&idx| eligible[idx]).collect();
 
-    if tail_fps.len() < 2 {
-        return 0;
-    }
+        let mut all_fps: Vec<EpisodeFingerprint> =
+            parallel_map_with_progress(&ref_eps, max_workers, phase, on_progress, |ep| {
+                extract_fn(ep)
+            })
+            .into_iter()
+            .flatten()
+            .collect();
 
-    let matches = find_shared_outros(&tail_fps);
-    let matched_count = matches.len();
-    refine_and_insert_matches(matches, ep_by_id, None, sub_cache, outros);
-    matched_count
+        if all_fps.len() < 2 {
+            return HashMap::new();
+        }
+        let Some(tmpl) = discover_outro_template(&all_fps) else {
+            return HashMap::new();
+        };
+
+        let remaining_eps: Vec<&ServerEpisodeInput> = eligible
+            .iter()
+            .enumerate()
+            .filter(|(idx, ep)| !ref_set.contains(idx) && !outros.contains_key(&ep.id))
+            .map(|(_, &ep)| ep)
+            .collect();
+        if !remaining_eps.is_empty() {
+            let rem_fps =
+                parallel_map_with_progress(&remaining_eps, max_workers, phase, on_progress, |ep| {
+                    extract_fn(ep)
+                });
+            all_fps.extend(rem_fps.into_iter().flatten());
+        }
+
+        match_outros_against_template(&all_fps, &tmpl)
+    } else {
+        let tail_fps: Vec<EpisodeFingerprint> =
+            parallel_map_with_progress(&eligible, max_workers, phase, on_progress, |ep| {
+                extract_fn(ep)
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+        if tail_fps.len() < 2 {
+            return HashMap::new();
+        }
+        let Some(tmpl) = discover_outro_template(&tail_fps) else {
+            return HashMap::new();
+        };
+        match_outros_against_template(&tail_fps, &tmpl)
+    };
+
+    refine_and_insert_matches(matches, ep_by_id, None, sub_cache, outros)
 }
 
 fn detect_season_outros<P>(
@@ -512,15 +649,16 @@ fn detect_season_outros<P>(
     on_progress: &mut P,
     outros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) where
+) -> HashMap<String, IntroSpan>
+where
     P: FnMut(ServerScanProgress),
 {
     let missing_any = season_eps.iter().any(|ep| !outros.contains_key(&ep.id));
     if !missing_any || season_eps.len() < 2 {
-        return;
+        return HashMap::new();
     }
 
-    let audio_matched = detect_season_outros_pass(
+    let audio_added = detect_season_outros_pass(
         season_eps,
         ep_by_id,
         OUTRO_TAIL_SCAN_SEC,
@@ -528,10 +666,11 @@ fn detect_season_outros<P>(
         max_workers,
         on_progress,
         |ep| {
+            let dur = effective_tail_duration(ep, OUTRO_TAIL_SCAN_SEC)?;
             extract_tail_audio_fingerprint(
                 &ep.path,
                 &ep.id,
-                ep.duration_sec,
+                dur,
                 OUTRO_TAIL_SCAN_SEC,
                 OUTRO_TAIL_STEP_SEC,
             )
@@ -540,27 +679,30 @@ fn detect_season_outros<P>(
         sub_cache,
     );
 
-    if audio_matched == 0 {
-        detect_season_outros_pass(
-            season_eps,
-            ep_by_id,
-            VISUAL_TAIL_SCAN_SEC,
-            "outro_visual",
-            max_workers,
-            on_progress,
-            |ep| {
-                extract_tail_visual_fingerprint(
-                    &ep.path,
-                    &ep.id,
-                    ep.duration_sec,
-                    VISUAL_TAIL_SCAN_SEC,
-                    VISUAL_TAIL_STEP_SEC,
-                )
-            },
-            outros,
-            sub_cache,
-        );
+    if !audio_added.is_empty() {
+        return audio_added;
     }
+
+    detect_season_outros_pass(
+        season_eps,
+        ep_by_id,
+        VISUAL_TAIL_SCAN_SEC,
+        "outro_visual",
+        max_workers,
+        on_progress,
+        |ep| {
+            let dur = effective_tail_duration(ep, VISUAL_TAIL_SCAN_SEC)?;
+            extract_tail_visual_fingerprint(
+                &ep.path,
+                &ep.id,
+                dur,
+                VISUAL_TAIL_SCAN_SEC,
+                VISUAL_TAIL_STEP_SEC,
+            )
+        },
+        outros,
+        sub_cache,
+    )
 }
 
 /// Extract container chapter markers (MKV/WebM/MP4) for intro and outro spans without FFmpeg.
@@ -581,18 +723,20 @@ pub fn detect_chapters_server(episodes: &[ServerEpisodeInput]) -> ChapterScanRes
     result
 }
 
-/// Run the server-side intro (& optionally outro) detection pipeline using optional
-/// precomputed chapter scan results.
-pub fn detect_show_server_with_chapters<F>(
+/// Run the server-side intro (& optionally outro) detection pipeline with incremental
+/// per-season batch callbacks so results can be persisted live during multi-season scans.
+pub fn detect_show_server_with_callbacks<F, B>(
     episodes: &[ServerEpisodeInput],
     precomputed_chapters: Option<ChapterScanResult>,
     use_ffmpeg: bool,
     detect_outros: bool,
     max_workers: usize,
     mut on_progress: F,
+    mut on_batch: B,
 ) -> ServerDetectionReport
 where
     F: FnMut(ServerScanProgress),
+    B: FnMut(&HashMap<String, IntroSpan>, &HashMap<String, IntroSpan>),
 {
     let ChapterScanResult {
         mut intros,
@@ -614,6 +758,10 @@ where
         res
     };
 
+    if !intros.is_empty() || !outros.is_empty() {
+        on_batch(&intros, &outros);
+    }
+
     let buckets = group_episodes_by_season(episodes, &intros);
     let ffmpeg_ready = use_ffmpeg && resolve_ffmpeg().is_some();
 
@@ -629,38 +777,46 @@ where
             let ep_by_id: HashMap<&str, &ServerEpisodeInput> =
                 season_eps.iter().map(|&ep| (ep.id.as_str(), ep)).collect();
 
+            let mut season_new_intros = HashMap::new();
             let chapter_intros_in_season = season_eps
                 .iter()
                 .filter(|ep| intros.contains_key(&ep.id))
                 .count();
             if chapter_intros_in_season < (season_eps.len() / 2).max(1) {
-                if detect_season_intros_audio(
+                let audio_added = detect_season_intros_audio(
                     season_eps,
                     &ep_by_id,
                     max_workers,
                     &mut on_progress,
                     &mut intros,
                     &mut sub_cache,
-                ) {
+                );
+                if !audio_added.is_empty() {
                     used_audio = true;
+                    season_new_intros.extend(audio_added);
                 }
                 let season_has_intro = season_eps.iter().any(|ep| intros.contains_key(&ep.id));
-                if !season_has_intro
-                    && detect_season_intros_visual(
+                if !season_has_intro {
+                    let visual_added = detect_season_intros_visual(
                         season_eps,
                         &ep_by_id,
                         max_workers,
                         &mut on_progress,
                         &mut intros,
                         &mut sub_cache,
-                    )
-                {
-                    used_visual = true;
+                    );
+                    if !visual_added.is_empty() {
+                        used_visual = true;
+                        season_new_intros.extend(visual_added);
+                    }
                 }
+            }
+            if !season_new_intros.is_empty() {
+                on_batch(&season_new_intros, &HashMap::new());
             }
 
             if detect_outros {
-                detect_season_outros(
+                let season_new_outros = detect_season_outros(
                     season_eps,
                     &ep_by_id,
                     max_workers,
@@ -668,6 +824,9 @@ where
                     &mut outros,
                     &mut sub_cache,
                 );
+                if !season_new_outros.is_empty() {
+                    on_batch(&HashMap::new(), &season_new_outros);
+                }
             }
         }
     }
@@ -693,6 +852,30 @@ where
         outros,
         method: method.to_string(),
     }
+}
+
+/// Run the server-side intro (& optionally outro) detection pipeline using optional
+/// precomputed chapter scan results.
+pub fn detect_show_server_with_chapters<F>(
+    episodes: &[ServerEpisodeInput],
+    precomputed_chapters: Option<ChapterScanResult>,
+    use_ffmpeg: bool,
+    detect_outros: bool,
+    max_workers: usize,
+    on_progress: F,
+) -> ServerDetectionReport
+where
+    F: FnMut(ServerScanProgress),
+{
+    detect_show_server_with_callbacks(
+        episodes,
+        precomputed_chapters,
+        use_ffmpeg,
+        detect_outros,
+        max_workers,
+        on_progress,
+        |_, _| {},
+    )
 }
 
 /// Run the full server-side intro & outro detection pipeline with per-season grouping,
@@ -754,10 +937,11 @@ pub fn detect_show_outros_server(
             .iter()
             .filter(|ep| is_tail_eligible(ep, OUTRO_TAIL_SCAN_SEC))
             .filter_map(|ep| {
+                let dur = effective_tail_duration(ep, OUTRO_TAIL_SCAN_SEC)?;
                 extract_tail_audio_fingerprint(
                     &ep.path,
                     &ep.id,
-                    ep.duration_sec,
+                    dur,
                     OUTRO_TAIL_SCAN_SEC,
                     OUTRO_TAIL_STEP_SEC,
                 )

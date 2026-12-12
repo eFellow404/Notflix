@@ -7,6 +7,7 @@ mod intros;
 mod shows;
 mod system;
 mod uploads;
+mod worker;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -83,8 +84,10 @@ pub struct AppState {
     pub(super) ffmpeg_manager: Arc<FfmpegManager>,
     pub(super) intro_jobs: Arc<intros::IntroJobManager>,
     pub(super) preview_semaphore: Arc<Semaphore>,
+    pub(super) thumbnail_semaphore: Arc<Semaphore>,
     pub(super) preview_cache: Arc<episodes::PreviewFrameCache>,
     pub(super) storyboard_jobs: Arc<episodes::StoryboardManager>,
+    pub(super) bg_notify: Arc<tokio::sync::Notify>,
     rate_limiter: Arc<auth::LoginRateLimiter>,
     upload_batches: Arc<uploads::UploadBatchCache>,
 }
@@ -102,6 +105,10 @@ impl AppState {
         let resolved_repo =
             canonicalize_clean(&candidate_repo).unwrap_or_else(|_| default_repo_dir());
         let resolved_static = static_dir.map(|p| canonicalize_clean(&p).unwrap_or(p));
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
         Self {
             store,
             static_dir: resolved_static,
@@ -113,9 +120,11 @@ impl AppState {
             server_config: ServerConfig::local(),
             ffmpeg_manager: Arc::new(FfmpegManager::new_disabled()),
             intro_jobs: Arc::new(intros::IntroJobManager::new()),
-            preview_semaphore: Arc::new(Semaphore::new(4)),
+            preview_semaphore: Arc::new(Semaphore::new(cores)),
+            thumbnail_semaphore: Arc::new(Semaphore::new(cores)),
             preview_cache: Arc::new(episodes::PreviewFrameCache::new()),
             storyboard_jobs: Arc::new(episodes::StoryboardManager::new()),
+            bg_notify: Arc::new(tokio::sync::Notify::new()),
             rate_limiter: Arc::new(auth::LoginRateLimiter::new()),
             upload_batches: Arc::new(uploads::UploadBatchCache::new()),
         }
@@ -143,6 +152,16 @@ impl AppState {
     pub fn set_repo_dir(&self, dir: PathBuf) {
         *lock_unpoisoned(&self.repo_dir) = dir;
         *lock_unpoisoned(&self.allow_release_fallback) = false;
+    }
+
+    /// Spawn the idle background library processor that pre-scans unscanned shows,
+    /// thumbnails, and storyboards even when zero clients are connected.
+    pub fn start_background_processor(&self) -> tokio::task::JoinHandle<()> {
+        worker::spawn_background_processor(self.clone())
+    }
+
+    pub(super) fn notify_background_processor(&self) {
+        self.bg_notify.notify_one();
     }
 
     pub(super) async fn with_store<F, T>(&self, f: F) -> Result<T>

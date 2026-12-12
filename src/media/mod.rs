@@ -12,10 +12,14 @@ use std::path::{Path, PathBuf};
 
 use crate::ffmpeg_bin::resolve_ffmpeg;
 
-pub use artwork::{find_or_generate_episode_thumbnail, find_show_poster, guess_image_mime};
+pub use artwork::{
+    find_existing_episode_thumbnail, find_or_generate_episode_thumbnail, find_show_poster,
+    guess_image_mime,
+};
 pub use preview::{
     compute_storyboard_layout, extract_preview_frame_jpeg, generate_or_load_storyboard,
-    load_cached_storyboard, StoryboardMeta, STORYBOARD_TILE_HEIGHT, STORYBOARD_TILE_WIDTH,
+    load_cached_storyboard, probe_media_duration_sec, StoryboardMeta, STORYBOARD_TILE_HEIGHT,
+    STORYBOARD_TILE_WIDTH,
 };
 pub use probe::{
     is_browser_compatible_audio_codec, parse_ffprobe_audio_streams, probe_audio_tracks, AudioTrack,

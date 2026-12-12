@@ -152,8 +152,11 @@ fn try_extract_thumbnail(
         "-loglevel",
         "error",
         "-y",
+        "-noaccurate_seek",
         "-ss",
         seek_ts,
+        "-threads",
+        "1",
         "-i",
     ])
     .arg(video_path)
@@ -181,6 +184,26 @@ fn try_extract_thumbnail(
     }
 }
 
+/// Return an already-cached or sidecar thumbnail image path for `episode_id` without
+/// invoking `ffmpeg`.
+pub fn find_existing_episode_thumbnail(
+    video_path: &Path,
+    cache_dir: &Path,
+    episode_id: &str,
+) -> Option<PathBuf> {
+    if let Some(sidecar) = find_sidecar_thumbnail(video_path) {
+        return Some(sidecar);
+    }
+
+    let safe_id = sanitize_episode_id(episode_id);
+    let cached = cache_dir.join(format!("{safe_id}.jpg"));
+    if is_non_empty_file(&cached) {
+        Some(cached)
+    } else {
+        None
+    }
+}
+
 /// Return a sidecar episode thumbnail, a cached generated thumbnail, or extract a new
 /// JPEG frame into `cache_dir` via `ffmpeg`.
 pub fn find_or_generate_episode_thumbnail(
@@ -188,17 +211,12 @@ pub fn find_or_generate_episode_thumbnail(
     cache_dir: &Path,
     episode_id: &str,
 ) -> Option<PathBuf> {
-    // Step 1: Sidecar image alongside the video file.
-    if let Some(sidecar) = find_sidecar_thumbnail(video_path) {
-        return Some(sidecar);
+    if let Some(existing) = find_existing_episode_thumbnail(video_path, cache_dir, episode_id) {
+        return Some(existing);
     }
 
-    // Step 2: Existing non-empty cached thumbnail.
     let safe_id = sanitize_episode_id(episode_id);
     let cached = cache_dir.join(format!("{safe_id}.jpg"));
-    if is_non_empty_file(&cached) {
-        return Some(cached);
-    }
 
     // Step 3: Extract frame with ffmpeg into a unique temp file and atomically rename.
     if !video_path.is_file() {

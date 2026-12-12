@@ -16,9 +16,10 @@ use crate::error::{NotflixError, Result};
 use crate::ffmpeg_bin::resolve_ffmpeg;
 use crate::linked_list::EpisodeNode;
 use crate::media::{
-    extract_preview_frame_jpeg, find_or_generate_episode_thumbnail, generate_or_load_storyboard,
-    guess_image_mime, load_cached_storyboard, probe_audio_tracks, stream_remuxed_video,
-    stream_video_file, StoryboardMeta,
+    extract_preview_frame_jpeg, find_existing_episode_thumbnail,
+    find_or_generate_episode_thumbnail, generate_or_load_storyboard, guess_image_mime,
+    load_cached_storyboard, probe_audio_tracks, stream_remuxed_video, stream_video_file,
+    StoryboardMeta,
 };
 use crate::storage::NotflixStore;
 use crate::subtitles::{discover_subtitles, load_subtitle_as_vtt};
@@ -174,9 +175,41 @@ impl StoryboardManager {
             .await;
         });
     }
+
+    pub(super) async fn generate_storyboard_and_wait(
+        self: &Arc<Self>,
+        video_path: PathBuf,
+        cache_dir: PathBuf,
+        episode_id: String,
+        duration_hint_sec: f64,
+    ) -> bool {
+        if load_cached_storyboard(&cache_dir, &episode_id).is_some() {
+            return true;
+        }
+
+        {
+            let mut active = lock_unpoisoned(&self.in_flight);
+            if !active.insert(episode_id.clone()) {
+                return true;
+            }
+        }
+
+        let _guard = StoryboardInFlightGuard {
+            manager: Arc::clone(self),
+            episode_id: episode_id.clone(),
+        };
+        let Ok(_permit) = self.semaphore.acquire().await else {
+            return false;
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            generate_or_load_storyboard(&video_path, &cache_dir, &episode_id, duration_hint_sec)
+        })
+        .await;
+        matches!(res, Ok(Some(_)))
+    }
 }
 
-fn thumbs_dir(store: &NotflixStore) -> PathBuf {
+pub(super) fn thumbs_dir(store: &NotflixStore) -> PathBuf {
     store.db_dir().join("thumbs")
 }
 
@@ -305,20 +338,58 @@ pub(super) async fn handle_episode_thumbnail(
     AuthScope(scope): AuthScope,
     AxumPath(episode_id): AxumPath<String>,
 ) -> Result<Response> {
-    let (bytes, mime) = state
+    enum ThumbLookup {
+        Hit {
+            bytes: Vec<u8>,
+            mime: &'static str,
+        },
+        Miss {
+            video_path: PathBuf,
+            cache_dir: PathBuf,
+        },
+    }
+
+    let eid = episode_id.clone();
+    let lookup = state
         .with_store(move |store| {
-            let ep = require_episode_for(store, &episode_id, &scope)?;
+            let ep = require_episode_for(store, &eid, &scope)?;
             let cache_dir = thumbs_dir(store);
-            let thumb_path = find_or_generate_episode_thumbnail(
-                Path::new(&ep.file_path),
-                &cache_dir,
-                &episode_id,
-            )
-            .ok_or_else(|| NotflixError::NotFound("Thumbnail not found".to_string()))?;
-            let data = read_file_or_not_found(&thumb_path, "Thumbnail not found")?;
-            Ok((data, guess_image_mime(&thumb_path)))
+            let video_path = PathBuf::from(&ep.file_path);
+            if let Some(thumb_path) = find_existing_episode_thumbnail(&video_path, &cache_dir, &eid)
+            {
+                let data = read_file_or_not_found(&thumb_path, "Thumbnail not found")?;
+                return Ok(ThumbLookup::Hit {
+                    bytes: data,
+                    mime: guess_image_mime(&thumb_path),
+                });
+            }
+            Ok(ThumbLookup::Miss {
+                video_path,
+                cache_dir,
+            })
         })
         .await?;
+
+    let (bytes, mime) = match lookup {
+        ThumbLookup::Hit { bytes, mime } => (bytes, mime),
+        ThumbLookup::Miss {
+            video_path,
+            cache_dir,
+        } => {
+            let _permit =
+                state.thumbnail_semaphore.acquire().await.map_err(|e| {
+                    NotflixError::Internal(format!("Thumbnail semaphore closed: {e}"))
+                })?;
+            run_blocking(move || {
+                let thumb_path =
+                    find_or_generate_episode_thumbnail(&video_path, &cache_dir, &episode_id)
+                        .ok_or_else(|| NotflixError::NotFound("Thumbnail not found".to_string()))?;
+                let data = read_file_or_not_found(&thumb_path, "Thumbnail not found")?;
+                Ok::<_, NotflixError>((data, guess_image_mime(&thumb_path)))
+            })
+            .await??
+        }
+    };
 
     Ok(state.cached_binary_response(mime, 86400, bytes))
 }

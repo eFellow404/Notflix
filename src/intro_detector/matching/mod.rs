@@ -8,7 +8,9 @@ mod template;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::{percentile, round2, EpisodeFingerprint, IntroSpan, MAX_INTRO_SEC, MIN_INTRO_SEC};
+use super::{
+    percentile, round2, EpisodeFingerprint, IntroSpan, IntroTemplate, MAX_INTRO_SEC, MIN_INTRO_SEC,
+};
 
 pub use consensus::{discover_intro_template, discover_intro_template_default};
 pub use template::match_episodes_against_template;
@@ -444,21 +446,24 @@ pub fn find_shared_intros_default(
     )
 }
 
-/// Find the repeating outro/credits sequence across episodes from tail fingerprints.
-///
-/// Each fingerprint in `tail_fingerprints` must store the full episode duration in
-/// `duration_sec` and tail feature vectors covering the final
-/// `vectors.len() as f64 * step_sec` seconds of the episode. Matched tail offsets are
-/// converted back into absolute episode timestamps, rejecting any match starting in the
-/// first 55% of the episode.
-pub fn find_shared_outros(tail_fingerprints: &[EpisodeFingerprint]) -> HashMap<String, IntroSpan> {
-    let raw_matches = find_shared_intros(
+/// Discover a consensus outro/credits [`IntroTemplate`] across reference tail fingerprints.
+pub fn discover_outro_template(tail_fingerprints: &[EpisodeFingerprint]) -> Option<IntroTemplate> {
+    discover_intro_template(
         tail_fingerprints,
         OUTRO_MIN_SEC,
         OUTRO_MAX_SEC,
         DEFAULT_SIM_THRESHOLD,
         DEFAULT_MAX_REF_EPISODES,
-    );
+    )
+}
+
+/// Extrapolate a discovered outro [`IntroTemplate`] onto tail fingerprints, mapping matched
+/// tail offsets back into absolute episode timestamps and guarding against first-half matches.
+pub fn match_outros_against_template(
+    tail_fingerprints: &[EpisodeFingerprint],
+    template: &IntroTemplate,
+) -> HashMap<String, IntroSpan> {
+    let raw_matches = match_episodes_against_template(tail_fingerprints, template);
     if raw_matches.is_empty() {
         return HashMap::new();
     }
@@ -499,4 +504,18 @@ pub fn find_shared_outros(tail_fingerprints: &[EpisodeFingerprint]) -> HashMap<S
     }
 
     results
+}
+
+/// Find the repeating outro/credits sequence across episodes from tail fingerprints.
+///
+/// Each fingerprint in `tail_fingerprints` must store the full episode duration in
+/// `duration_sec` and tail feature vectors covering the final
+/// `vectors.len() as f64 * step_sec` seconds of the episode. Matched tail offsets are
+/// converted back into absolute episode timestamps, rejecting any match starting in the
+/// first 55% of the episode.
+pub fn find_shared_outros(tail_fingerprints: &[EpisodeFingerprint]) -> HashMap<String, IntroSpan> {
+    let Some(template) = discover_outro_template(tail_fingerprints) else {
+        return HashMap::new();
+    };
+    match_outros_against_template(tail_fingerprints, &template)
 }

@@ -29,9 +29,9 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 | `src/media/` | Media delivery & inspection (`mod.rs`, `streaming.rs`, `probe.rs`, `artwork.rs`, `preview.rs`): HTTP 206 byte-range streaming (256 KiB chunks), `ffprobe` audio stream probing, on-the-fly `ffmpeg` fMP4 audio remuxing, show posters, episode thumbnails, seek-bar hover frame previews & `240×135` storyboard sprites |
 | `src/subtitles.rs` | `.srt`/`.vtt` discovery (same folder + `Subs/`/`Subtitles/` + nested stem folders), language/tag parsing, pure-Rust SRT→WebVTT conversion (UTF-8 & Latin-1) |
 | `src/chapters/` | Pure-Rust MKV (EBML) and MP4 (`chpl`/`trak`) chapter parser + intro & outro classifiers (`mod.rs`, `mkv.rs`, `mp4.rs`) |
-| `src/intro_detector/` | Server-side intro & outro fingerprinting (`mod.rs`, `pipeline.rs`, `audio.rs`, `visual.rs`, `refine.rs`, `matching/{mod,pairwise,consensus,template}.rs`): per-season grouping, 8 kHz / 0.5s 24-band spectral + 12-bin Chroma + CMN (4-wide Goertzel), `ffmpeg` `16×12` RGB24 visual fallback, ±1.5s silence-dip & subtitle boundary snapping, 5s block discovery, consensus boundary refinement, and `IntroTemplate` extrapolation |
+| `src/intro_detector/` | Server-side intro & outro fingerprinting (`mod.rs`, `pipeline.rs`, `audio.rs`, `visual.rs`, `refine.rs`, `matching/{mod,pairwise,consensus,template}.rs`): per-season grouping, Radix-2 FFT 8 kHz / 0.5s 24-band spectral + 12-bin Chroma + CMN + windowed matching, keyframe-only (`-skip_frame nokey`) `ffmpeg` `16×12` RGB24 visual fallback, ±1.5s silence-dip & subtitle boundary snapping, 5s block discovery, consensus boundary refinement, `IntroTemplate` extrapolation, and reference-sampled outro matching |
 | `src/updater/` | Dual-mode offline-safe updater (`mod.rs`, `backup.rs`, `git.rs`, `release.rs`, `startup.rs`): Git fast-forward & GitHub Releases updaters, WAL-safe SQLite backups, magic-byte validation, atomic swap & `.old` cleanup |
-| `src/server/` | Modular Axum router (`mod.rs`, `auth.rs`, `uploads.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`) |
+| `src/server/` | Modular Axum router (`mod.rs`, `auth.rs`, `uploads.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`, `worker.rs`) |
 | `static/` | Embedded web UI (`index.html`, `styles.css`, `app.js`, `js/{state,utils,auth,upload,library,library-modals,sidebar,seasons,player,player-tracks,player-controls,player-preview,intro,updater}.js` — 100% server-side intro detection; `intro.js` polls server scan status) |
 
 ---
@@ -57,17 +57,18 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 
 ### E. 100% Server-Side Intro & Outro Detection (`src/intro_detector/`, `src/server/intros.rs`)
 1. **Stage 1 — Chapters**: Pure-Rust MKV/MP4 chapter parsing (`Opening`, `Intro`, `OP`, `Theme Song`; `End Credits`, `Credits`, `Outro`, `ED`).
-2. **Stage 2 — 8 kHz Spectral + Chroma Audio**: `ffmpeg` 8 kHz mono PCM → 4-wide unrolled Goertzel 24-band spectral + 12-bin Chroma + CMN vectors (`0.5s` step), plus a `0.1s` RMS envelope; silent frames skip `i16→f64` conversion via `i64` energy pre-check.
-3. **Stage 3 — Server Visual Fallback**: `ffmpeg` `16×12` RGB24 (`8×6` Luma + `4×3` Cb/Cr) extraction when chapters + audio find no intro in a season (zero browser decoding).
-4. **Stage 4 — Boundary Snapping**: ±1.5s silence-dip snapping (`snap_span_to_silence`) and `.srt`/`.vtt` dialogue-cue protection (`guard_span_with_subtitles`).
-- **Per-Season Grouping & Background Queue**: Episodes group by `season`; `IntroJobManager` (1 concurrent show job, single `jobs` map with monotonic generation IDs, precomputed chapter reuse) runs scans asynchronously—auto-queued on folder add, rescan with new files, or upload finalization—and waits for active `FfmpegManager` downloads before running FFmpeg stages.
+2. **Stage 2 — 8 kHz Spectral + Chroma Audio**: Single-threaded `ffmpeg` (`-threads 1`) 8 kHz mono PCM → pure-Rust Radix-2 Cooley-Tukey FFT (`512`/`1024`-pt Hann-windowed) 24-band spectral + 12-bin Chroma + CMN vectors (`0.5s` step), plus a `0.1s` RMS envelope; silent frames skip FFT via `i64` energy pre-check, and once a template is found, remaining episodes use a fast ±75s windowed audio scan around the median intro start before falling back to full scan.
+3. **Stage 3 — Server Visual Fallback**: `ffmpeg` (`-threads 1 -skip_frame nokey`, with full-decode fallback if too few keyframes) `16×12` RGB24 (`8×6` Luma + `4×3` Cb/Cr) extraction when chapters + audio find no intro in a season (zero browser decoding).
+4. **Stage 4 — Reference-Sampled Outros & Boundary Snapping**: Seasons with >6 episodes sample up to 5 reference episodes for `discover_outro_template` before scanning the rest (aborting early when no shared outro exists, and probing missing durations via `ffprobe`); ±1.5s silence-dip snapping (`snap_span_to_silence`, offset-aware for windowed scans) and `.srt`/`.vtt` dialogue-cue protection (`guard_span_with_subtitles`).
+- **Per-Season Grouping & Incremental Persistence**: Episodes group by `season`; `IntroJobManager` (1 concurrent show job, single `jobs` map with monotonic generation IDs, using all available CPU cores, precomputed chapter reuse) saves detected spans per-season via `detect_show_server_with_callbacks` so UI `pollIntroStatus` updates Skip Intro live, and waits for active `FfmpegManager` downloads before running FFmpeg stages.
+- **Proactive Idle Background Processing (`src/server/worker.rs`)**: `notflix-server` runs a background library sweep even with zero connected clients (`NOTFLIX_BACKGROUND_SCAN=0` to disable) that detects intros/outros on unscanned shows and pre-generates missing episode thumbnails and `-threads 0` storyboard sprites across all CPU cores.
 
 ### F. Hover Scrub-Bar Previews & Storyboards (`src/media/preview.rs`, `static/js/player-{controls,preview}.js`)
 - **3-Tier Instant Client Preview**:
   1. **Sprite Sheet (0ms)**: Percentage-positioned `240×135` tiled JPEG storyboard once ready (scales cleanly to responsive & fullscreen sizes with zero layout reads).
   2. **Hidden `<video>` `fastSeek` Queue**: Lazily attaches `/api/episodes/{id}/stream` (when not remuxing) with a non-canceling single-flight `fastSeek` queue so scrubbing responds immediately via browser hardware decoding before the sprite finishes, and detaches as soon as the sprite loads.
-  3. **Non-Aborting Server Frame Queue**: `GET /api/episodes/{id}/preview?t=<sec>` extracts a `320px`-wide JPEG frame via `ffmpeg -noaccurate_seek -ss` (capped by 4-permit `preview_semaphore`, backed by a 256-entry in-memory `PreviewFrameCache`).
-- **Cached Storyboard Sprites**: `GET /api/episodes/{id}/storyboard` returns cached metadata or triggers deduplicated background `240×135` sprite-sheet generation (up to 240 frames) in `<db_dir>/thumbs/sprites/` (`StoryboardManager`, 1 permit, `Uuid::new_v4()` `.part` staging, `-skip_frame nokey` with fallback), served via `GET /api/episodes/{id}/storyboard/image`.
+  3. **Non-Aborting Server Frame Queue**: `GET /api/episodes/{id}/preview?t=<sec>` extracts a `320px`-wide JPEG frame via `ffmpeg -noaccurate_seek -ss` (capped by `preview_semaphore` scaled to all CPU cores, backed by a 256-entry in-memory `PreviewFrameCache`).
+- **Cached Storyboard Sprites & Throttled Thumbnails**: `GET /api/episodes/{id}/storyboard` returns cached metadata or triggers deduplicated background `240×135` sprite-sheet generation (up to 240 frames) in `<db_dir>/thumbs/sprites/` (`StoryboardManager`, 1 permit, `-threads 0` multi-core FFmpeg, `Uuid::new_v4()` `.part` staging, `-skip_frame nokey` with fallback), served via `GET /api/episodes/{id}/storyboard/image`; `GET /api/episodes/{id}/thumbnail` serves sidecars/cached JPEGs lock-free and caps cache-miss `ffmpeg -noaccurate_seek -threads 1` extractions via `thumbnail_semaphore` (sized to all CPU cores).
 - **60fps Zero-Reflow Frontend**: `player-controls.js` caches `seekBar.getBoundingClientRect()`, measures `#seekHoverTip` via `ResizeObserver`, and `player-preview.js` short-circuits unchanged sprite tiles or LRU-cached fallback buckets (`frameCache`, max 60 object URLs).
 
 ### G. Playback UX, Artwork, History & Launch (`src/media/artwork.rs`, `src/storage/history.rs`)
@@ -137,6 +138,7 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 | `NOTFLIX_FFMPEG_DIR` | Both | Override managed `ffmpeg`/`ffprobe` dir (default `<db_dir>/bin`) |
 | `NOTFLIX_FFMPEG_PATH` / `NOTFLIX_FFPROBE_PATH` | Both | Explicit binary path overrides |
 | `NOTFLIX_FFMPEG_BASE_URL` | Both | Override download base URL for managed binaries |
+| `NOTFLIX_BACKGROUND_SCAN=0\|false\|no\|off` | `notflix-server` | Disable proactive idle background scanning (intros, thumbnails, storyboards) |
 
 ---
 

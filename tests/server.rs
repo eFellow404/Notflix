@@ -921,3 +921,52 @@ async fn test_episode_preview_and_storyboard_endpoints() {
     );
     assert_eq!(img_bytes, fake_jpeg);
 }
+
+#[tokio::test]
+async fn test_background_processor_scans_unscanned_shows_without_connections() {
+    let tmp = TempDir::new().unwrap();
+    let show_dir = tmp.path().join("IdleShow");
+    fs::create_dir_all(&show_dir).unwrap();
+
+    let ep_bytes = build_minimal_mkv_with_chapters(&[
+        (0.0, 20.0, "Cold Open"),
+        (20.0, 75.0, "Opening Credits"),
+        (75.0, 1140.0, "Main"),
+        (1140.0, 1200.0, "End Credits"),
+    ]);
+    fs::write(show_dir.join("S01E01.mkv"), &ep_bytes).unwrap();
+    fs::write(show_dir.join("S01E02.mkv"), &ep_bytes).unwrap();
+
+    let store = NotflixStore::new(Some(tmp.path().join("idle.db"))).unwrap();
+    let (show, _) = store
+        .add_show(&show_dir.to_string_lossy(), Some("Idle Show"))
+        .unwrap();
+    assert!(show.intro_scanned_at.is_none());
+
+    let state = AppState::new(store.clone(), None, None, None, true);
+    let bg = state.start_background_processor();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut scanned = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((updated_show, _)) = store.get_show(&show.id).unwrap() {
+            if updated_show.intro_scanned_at.is_some() {
+                scanned = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    bg.abort();
+    assert!(scanned, "background processor should scan unscanned shows");
+
+    let (_, ll) = store.get_show(&show.id).unwrap().unwrap();
+    assert_eq!(ll.len(), 2);
+    for ep in ll.iter() {
+        assert!((ep.intro_start_sec.unwrap() - 20.0).abs() < 1e-6);
+        assert!((ep.intro_end_sec.unwrap() - 75.0).abs() < 1e-6);
+        assert_eq!(ep.intro_source, "chapters");
+        assert!((ep.outro_start_sec.unwrap() - 1140.0).abs() < 1e-6);
+    }
+}

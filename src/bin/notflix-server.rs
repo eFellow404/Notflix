@@ -422,15 +422,17 @@ async fn run_server(cli: Cli, store: NotflixStore) -> Result<(), String> {
     let state = AppState::new(store, cli.static_dir, None, None, cli.quiet)
         .with_ffmpeg_manager(ffmpeg_manager)
         .with_server_config(server_config);
+    let bg_processor = state.start_background_processor();
     let app = build_router(state);
 
-    axum::serve(
+    let serve_res = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|e| format!("Server error: {e}"))?;
+    .await;
+    bg_processor.abort();
+    serve_res.map_err(|e| format!("Server error: {e}"))?;
 
     println!("\nShutting down Notflix Server...");
     Ok(())

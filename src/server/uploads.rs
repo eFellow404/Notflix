@@ -490,6 +490,7 @@ fn rescan_uploaded_show(
             super::intros::enqueue_background_scan(state, sum.show.id.clone(), false);
         }
     }
+    state.notify_background_processor();
     Ok((summary, ll.to_json()))
 }
 
@@ -533,6 +534,7 @@ fn index_uploaded_batch(
             super::intros::enqueue_background_scan(state, sum.show.id.clone(), false);
         }
     }
+    state.notify_background_processor();
     Ok((summary, ll.to_json()))
 }
 

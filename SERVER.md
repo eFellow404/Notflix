@@ -204,8 +204,7 @@ journalctl -u notflix-server -f
 > **Admins** also see a **Server Folder** tab inside `+ Add Media` to import folders already sitting inside `--media-root` without re-uploading them.
 
 ### Automatic Intros, Outros & Hover Previews
-- When a TV show with 2+ episodes is uploaded, added, or rescanned, the server automatically queues a background intro & outro detection scan (chapters → 8 kHz spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) with live progress in the player.
-- Hovering over the video seekbar shows instant frame previews and generates a cached `240×135` sprite-sheet storyboard per episode for smooth scrubbing.
+- When a TV show with 2+ episodes is uploaded, added, or rescanned—and proactively in the background even with no clients connected (`NOTFLIX_BACKGROUND_SCAN=0` to disable)—the server runs intro & outro detection (chapters → 8 kHz FFT spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) across all available CPU cores and pre-generates episode thumbnails and `240×135` sprite-sheet storyboards ahead of playback.
 
 ### Managing Uploads & Account Settings
 - **Rename / Change Visibility:** Click the edit icon on any show or movie you own to rename it or toggle **Shared** / **Private**.
@@ -269,6 +268,7 @@ notflix-server passcode disable
 | `NOTFLIX_FFMPEG_PATH` / `NOTFLIX_FFPROBE_PATH` | Explicit paths to `ffmpeg` and `ffprobe` binaries |
 | `NOTFLIX_FFMPEG_DIR` | Override managed `ffmpeg`/`ffprobe` binary directory (defaults to `<db_dir>/bin`) |
 | `NOTFLIX_FFMPEG_BASE_URL` | Override base download URL for managed `ffmpeg`/`ffprobe` binaries |
+| `NOTFLIX_BACKGROUND_SCAN=0` | Disable proactive idle background intro, thumbnail, and storyboard pre-processing |
 
 ---
 

@@ -20,18 +20,19 @@ pub use crate::chapters::{
     extract_mp4_chapters, is_intro_chapter_title, is_outro_chapter_title, ChapterMarker,
 };
 pub use audio::{
-    extract_audio_analysis, extract_audio_analysis_from_pcm, extract_audio_fingerprint,
-    extract_audio_fingerprint_from_pcm, extract_tail_audio_fingerprint, AudioAnalysis,
-    DEFAULT_AUDIO_SCAN_SEC, DEFAULT_AUDIO_STEP_SEC, HIGH_RES_AUDIO_SAMPLE_RATE,
+    extract_audio_analysis, extract_audio_analysis_from_pcm, extract_audio_analysis_window,
+    extract_audio_fingerprint, extract_audio_fingerprint_from_pcm, extract_tail_audio_fingerprint,
+    AudioAnalysis, DEFAULT_AUDIO_SCAN_SEC, DEFAULT_AUDIO_STEP_SEC, HIGH_RES_AUDIO_SAMPLE_RATE,
 };
 pub use matching::{
-    discover_intro_template, discover_intro_template_default, find_shared_intros,
-    find_shared_intros_default, find_shared_outros, match_episodes_against_template,
+    discover_intro_template, discover_intro_template_default, discover_outro_template,
+    find_shared_intros, find_shared_intros_default, find_shared_outros,
+    match_episodes_against_template, match_outros_against_template,
 };
 pub use pipeline::{
     detect_chapters_server, detect_show_intros_server, detect_show_outros_server,
-    detect_show_server, detect_show_server_with_chapters, ChapterScanResult, ServerDetectionReport,
-    ServerEpisodeInput, ServerScanProgress,
+    detect_show_server, detect_show_server_with_callbacks, detect_show_server_with_chapters,
+    ChapterScanResult, ServerDetectionReport, ServerEpisodeInput, ServerScanProgress,
 };
 pub use refine::{
     guard_span_with_subtitles, parse_vtt_cues, refine_span_with_episode_subtitles,

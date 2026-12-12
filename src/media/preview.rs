@@ -109,7 +109,8 @@ pub fn extract_preview_frame_jpeg(video_path: &Path, timestamp_sec: f64) -> Opti
     }
 }
 
-fn probe_media_duration_sec(video_path: &Path) -> Option<f64> {
+/// Probe total media duration in seconds using `ffprobe`.
+pub fn probe_media_duration_sec(video_path: &Path) -> Option<f64> {
     if !video_path.is_file() {
         return None;
     }
@@ -187,7 +188,7 @@ fn try_generate_storyboard_sprite(
     skip_non_key: bool,
 ) -> bool {
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-v", "error", "-y", "-threads", "2"]);
+    cmd.args(["-v", "error", "-y", "-threads", "0"]);
     if skip_non_key {
         cmd.args(["-skip_frame", "nokey"]);
     }

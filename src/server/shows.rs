@@ -268,6 +268,7 @@ pub(super) async fn handle_create_show(
     if show.media_type != "movie" && ll.len() >= 2 {
         intros::enqueue_background_scan(&state, show.id.clone(), false);
     }
+    state.notify_background_processor();
 
     Ok(json_no_store(
         StatusCode::CREATED,
@@ -382,8 +383,11 @@ pub(super) async fn handle_rescan_show(
         .await?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
 
-    if diff.added > 0 && show.media_type != "movie" && ll.len() >= 2 {
-        intros::enqueue_background_scan(&state, show.id.clone(), false);
+    if diff.added > 0 {
+        if show.media_type != "movie" && ll.len() >= 2 {
+            intros::enqueue_background_scan(&state, show.id.clone(), false);
+        }
+        state.notify_background_processor();
     }
 
     Ok(json_no_store(

@@ -1,6 +1,6 @@
 //! Server-only intro and outro/credits detection HTTP endpoints and background job manager.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,12 +11,12 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::error::{NotflixError, Result};
 use crate::ffmpeg_bin::{resolve_ffmpeg, FfmpegManager};
 use crate::intro_detector::{
-    detect_chapters_server, detect_show_server_with_chapters, ChapterScanResult, IntroSpan,
+    detect_chapters_server, detect_show_server_with_callbacks, ChapterScanResult, IntroSpan,
     ServerEpisodeInput,
 };
 use crate::linked_list::{EpisodeLinkedList, LinkedListJson};
@@ -123,6 +123,7 @@ pub struct IntroJobManager {
     jobs: StdMutex<HashMap<String, JobEntry>>,
     next_gen: AtomicU64,
     semaphore: Arc<Semaphore>,
+    done_notify: Arc<Notify>,
 }
 
 impl IntroJobManager {
@@ -131,6 +132,7 @@ impl IntroJobManager {
             jobs: StdMutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
             semaphore: Arc::new(Semaphore::new(1)),
+            done_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -170,29 +172,42 @@ impl IntroJobManager {
     }
 
     fn finish_if_gen(&self, show_id: &str, gen: u64, finished: IntroJobStatus) {
-        let mut jobs = lock_unpoisoned(&self.jobs);
-        if let Some(entry) = jobs.get_mut(show_id) {
-            if entry.gen == gen {
-                entry.chapters_checked = true;
-                entry.status = finished;
+        let mut updated = false;
+        {
+            let mut jobs = lock_unpoisoned(&self.jobs);
+            if let Some(entry) = jobs.get_mut(show_id) {
+                if entry.gen == gen {
+                    entry.chapters_checked = true;
+                    entry.status = finished;
+                    updated = true;
+                }
             }
+        }
+        if updated {
+            self.done_notify.notify_waiters();
         }
     }
 
     pub(super) fn set_completed_sync(&self, status: IntroJobStatus) {
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        lock_unpoisoned(&self.jobs).insert(
-            status.show_id.clone(),
-            JobEntry {
-                gen,
-                chapters_checked: true,
-                status,
-            },
-        );
+        {
+            lock_unpoisoned(&self.jobs).insert(
+                status.show_id.clone(),
+                JobEntry {
+                    gen,
+                    chapters_checked: true,
+                    status,
+                },
+            );
+        }
+        self.done_notify.notify_waiters();
     }
 
     pub(super) fn remove(&self, show_id: &str) {
-        lock_unpoisoned(&self.jobs).remove(show_id);
+        {
+            lock_unpoisoned(&self.jobs).remove(show_id);
+        }
+        self.done_notify.notify_waiters();
     }
 }
 
@@ -299,6 +314,29 @@ fn detect_intros_response(
             status,
         },
     )
+}
+
+/// Enqueue a server-side background intro/outro scan for `show_id` and await completion.
+pub(super) async fn scan_show_and_wait(state: &AppState, show_id: String, force: bool) {
+    let initial = enqueue_background_scan(state, show_id.clone(), force);
+    if !initial.scanning {
+        return;
+    }
+
+    loop {
+        let notified = state.intro_jobs.done_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let still_scanning = state
+            .intro_jobs
+            .status_for(&show_id)
+            .map(|st| st.scanning)
+            .unwrap_or(false);
+        if !still_scanning {
+            return;
+        }
+        notified.await;
+    }
 }
 
 /// Queue a deduplicated server-side background intro/outro scan for `show_id`.
@@ -467,13 +505,17 @@ fn enqueue_background_scan_with_chapters(
         }
 
         let max_workers = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 2))
-            .unwrap_or(1);
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
 
         let jobs = Arc::clone(&state.intro_jobs);
+        let store = state.store.clone();
         let sid = show_id.clone();
+        let mut persisted_intros: HashSet<String> = HashSet::new();
+        let mut persisted_outros: HashSet<String> = HashSet::new();
         let report_res = run_blocking(move || {
-            detect_show_server_with_chapters(
+            detect_show_server_with_callbacks(
                 &inputs,
                 precomputed_chapters,
                 true,
@@ -488,6 +530,29 @@ fn enqueue_background_scan_with_chapters(
                         st.phase = phase_label;
                         st.completed = prog.completed;
                         st.total = prog.total;
+                    });
+                },
+                |batch_intros, batch_outros| {
+                    if !jobs.is_current_gen(&sid, gen) {
+                        return;
+                    }
+                    if !batch_intros.is_empty()
+                        && store
+                            .save_show_intros(&sid, batch_intros, !force, false)
+                            .is_ok()
+                    {
+                        persisted_intros.extend(batch_intros.keys().cloned());
+                    }
+                    if !batch_outros.is_empty()
+                        && store.save_show_outros(&sid, batch_outros, !force).is_ok()
+                    {
+                        persisted_outros.extend(batch_outros.keys().cloned());
+                    }
+                    let intro_count = persisted_intros.len();
+                    let outro_count = persisted_outros.len();
+                    jobs.update_status_if_gen(&sid, gen, |st| {
+                        st.detected_count = intro_count;
+                        st.outro_detected_count = outro_count;
                     });
                 },
             )

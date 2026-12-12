@@ -249,6 +249,7 @@ async function pollIntroStatus(
   { token, silent = false, initialStatus = null } = {}
 ) {
   setScanningState(true);
+  let lastDetectedCount = Number(initialStatus?.detected_count) || 0;
   if (initialStatus) {
     refreshIntroUI(formatStatusText(initialStatus));
   }
@@ -266,6 +267,17 @@ async function pollIntroStatus(
       if (isScanCancelled(token, showId)) return;
 
       if (status.scanning) {
+        const curDetected = Number(status.detected_count) || 0;
+        if (curDetected > lastDetectedCount) {
+          lastDetectedCount = curDetected;
+          try {
+            const data = await api(`/api/shows/${encodePath(showId)}`);
+            if (isScanCancelled(token, showId)) return;
+            applyShowIntroResponse(data);
+          } catch {
+            // Non-fatal; final poll will reconcile full show state
+          }
+        }
         refreshIntroUI(formatStatusText(status));
         continue;
       }

@@ -1,4 +1,4 @@
-//! Notflix — Lightweight local TV show player built for plain folders of DVD-ripped video files.
+//! Notflix — Lightweight local TV show and movie player built for plain folders of personal, DRM-free video files.
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD_SHA: &str = env!("NOTFLIX_BUILD_SHA");

@@ -1,6 +1,6 @@
 # Notflix
 
-A lightweight, single-binary TV show & movie player written in **Rust**, built for plain folders of DVD-ripped video files—with an optional multi-user self-hosted server executable for streaming across devices.
+A lightweight, single-binary TV show & movie player written in **Rust**, built for plain folders of personal, DRM-free video files—with an optional multi-user self-hosted server executable for streaming your media library across your devices.
 
 [Features](#features) · [Quickstart](#quickstart) · [Keyboard Shortcuts](#keyboard-shortcuts-watch-view) · [Server Guide (`notflix-server`)](SERVER.md) · [Development](#development--testing)
 
@@ -21,17 +21,17 @@ Both binaries embed the exact same web UI (`rust-embed`) and SQLite engine (`rus
 
 ### Smart Folder Library
 - **Zero-Config Folder Scanning**: Point Notflix at any local folder (flat folders or nested `Season` / `Disc` / `Bonus` subfolders) via the built-in folder picker or by pasting a path.
-- **Intelligent DVD-Rip Ordering**: Handles `S01E02`, `1x02`, `Season 1 Episode 2`, MakeMKV `Disc 1/title_t00.mkv`, DVD `VTS_01_1.VOB`, 3-digit `101/201` codes via sibling consensus, natural numeric sorting (`ep2` before `ep10`), constant show-title number suppression (`24`, `The 100`), `Pilot` priority, and `Extras`/`Bonus` separation.
+- **Intelligent Episode Ordering**: Handles `S01E02`, `1x02`, `Season 1 Episode 2`, `Disc 1/title_t00.mkv`, `VTS_01_1.VOB`, 3-digit `101/201` codes via sibling consensus, natural numeric sorting (`ep2` before `ep10`), constant show-title number suppression (`24`, `The 100`), `Pilot` priority, and `Extras`/`Bonus` separation.
 - **Persisted Doubly Linked List**: Maintains episode playback order in `EpisodeLinkedList` (`head`, `tail`, `current`, `prev`/`next` pointers) in SQLite for $O(1)$ Next/Previous navigation and drag-and-drop manual reordering.
 - **Non-Destructive Rescans**: Pick up newly added or removed episodes anytime without losing watch progress, intro/outro markers, or manual ordering.
-- **Local Posters, Thumbnails & Continue Watching**: Renders local show artwork (`poster.jpg`, `folder.png`, `cover.webp`, etc.), sidecar or lazy-cached episode thumbnails, and a **Continue Watching** strip for shows in progress.
+- **Cover Art, Thumbnails & Continue Watching**: Prefers local show artwork (`poster.jpg`, `folder.png`, `cover.webp`, etc.), automatically fetches cover art via TVMaze / iTunes Search into `<db_dir>/thumbs/posters/` (`NOTFLIX_POSTER_FETCH=0` to disable) with an `ffmpeg` frame fallback, caches episode thumbnails, and presents a clean poster-first homepage with a single **Continue Watching** strip.
 
 ### Cinema Playback & Hover Previews
 - **Async HTTP 206 Video Streaming**: Powered by `tokio` + `axum` with 256 KiB chunked byte-range streaming, instant scrubbing, and silent disconnect handling.
 - **Seek-Bar Hover Frame Previews**: Hovering over the progress bar displays a crisp preview frame box (instant hardware `<video>` `fastSeek` + cached server frames while a `240×135` sprite-sheet storyboard generates in the background for 60fps scrubbing).
 - **Automatic Timeplace Saving**: Persists playback position periodically, on pause/seek/episode switch, and on tab close (`navigator.sendBeacon`), resuming right where you stopped.
 - **Automatic Subtitles (`.srt` & `.vtt`)**: Discovers subtitle tracks alongside video files or inside `Subs/` / `Subtitles/` subfolders, converts `.srt` (UTF-8 & Latin-1) to WebVTT in pure Rust, and provides a fullscreen **CC** toggle (`C`).
-- **On-the-Fly Audio Track Switching & Remuxing**: Uses `ffprobe` to detect browser-incompatible DVD audio (AC3, EAC3, DTS, TrueHD) and streams lossless video + stereo AAC audio via `ffmpeg` (`-c:v copy`) with a one-click **Fix Audio (Remux)** fallback.
+- **On-the-Fly Audio Track Switching & Remuxing**: Uses `ffprobe` to detect browser-incompatible surround/media audio codecs (AC3, EAC3, DTS, TrueHD) and streams lossless video + stereo AAC audio via `ffmpeg` (`-c:v copy`) with a one-click **Fix Audio (Remux)** fallback.
 
 ### 100% Server-Side Intro & Outro Detection
 - **4-Stage Automated Pipeline** (zero browser video scanning):
@@ -75,7 +75,7 @@ Notflix opens **http://127.0.0.1:8080** automatically in your default browser.
 
 ### Multi-User Server Quickstart (`notflix-server`)
 
-To host Notflix on a Raspberry Pi or home server so you and friends can sign in from any browser and upload TV shows & movies:
+To host Notflix on a Raspberry Pi or home server so authorized users on your private server can sign in from any browser and stream your personal media library:
 
 ```bash
 ./target/release/notflix-server \
@@ -127,7 +127,6 @@ GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) 
 | <kbd>M</kbd> | Mute / Unmute |
 | <kbd>N</kbd> | Next episode (`current.next`) |
 | <kbd>P</kbd> | Previous episode (`current.prev`) |
-| <kbd>R</kbd> | Restart episode from `0:00` |
 | <kbd>F</kbd> | Toggle fullscreen (keeps Skip Intro & Up Next visible) |
 
 ---
@@ -153,6 +152,11 @@ See **[AGENTS.md](AGENTS.md)** for the full architecture map, REST API reference
 - **`notflix`** is a **local personal media player** bound to `127.0.0.1` by default without authentication. Never expose `notflix --host 0.0.0.0` directly on an untrusted network.
 - **`notflix-server`** enforces Argon2id password & passcode hashing, `HttpOnly; SameSite=Lax` session cookies, IP login/signup rate limiting, and `--media-root` path jailing. Always serve it over HTTPS (e.g., Tailscale Serve/Funnel or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
 
+## Legal, Content & Attribution
+
+- **Personal, DRM-Free Media Only**: Notflix is a general-purpose local media player and self-hosted library manager. It does not provide media content, rip discs, or circumvent DRM/copy protection. Users are solely responsible for ensuring they have the legal right to store, stream, and share any media files they add to Notflix under the copyright laws of their jurisdiction.
+- **Metadata & Cover Art Attribution**: When online poster lookup is enabled (`NOTFLIX_POSTER_FETCH=0` to disable), TV show poster metadata is provided by the [TVMaze API](https://www.tvmaze.com/api) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), and movie / fallback TV poster metadata is queried from the Apple iTunes Search API. All artwork remains the property of its respective copyright holders.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for open-source dependency notices.

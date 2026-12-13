@@ -10,23 +10,25 @@
   <header class="topbar">
     <div class="topbar-left">
       <button id="brandBtn" class="brand" type="button" title="Back to Library">
-        <svg class="brand-logo" width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <svg class="brand-logo" width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <defs>
-            <linearGradient id="nfRibbonTop" x1="6" y1="3" x2="26" y2="29" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#ff3b45" />
-              <stop offset="100%" stop-color="#b80d17" />
+            <linearGradient id="nfFrameTop" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#23293d" />
+              <stop offset="100%" stop-color="#111521" />
             </linearGradient>
-            <linearGradient id="nfStemTop" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#d4141e" />
-              <stop offset="100%" stop-color="#87060d" />
+            <linearGradient id="nfAccentTop" x1="4" y1="5" x2="28" y2="27" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#ff6b4a" />
+              <stop offset="100%" stop-color="#f59e0b" />
             </linearGradient>
-            <filter id="nfFoldTop" x="-20%" y="-10%" width="140%" height="120%">
-              <feDropShadow dx="0" dy="0" stdDeviation="1.4" flood-color="#000" flood-opacity="0.55" />
-            </filter>
           </defs>
-          <polygon points="5,3 11.5,3 11.5,29 5,29" fill="url(#nfStemTop)" />
-          <polygon points="20.5,3 27,3 27,29 20.5,29" fill="url(#nfStemTop)" />
-          <polygon points="5,3 12,3 27,29 20,29" fill="url(#nfRibbonTop)" filter="url(#nfFoldTop)" />
+          <rect x="2" y="4" width="28" height="24" rx="6.5" fill="url(#nfFrameTop)" stroke="url(#nfAccentTop)" stroke-width="1.6" />
+          <rect x="6.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="14.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="22.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="6.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="14.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="22.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <path d="M13.2 11.4C13.2 10.65 14.02 10.18 14.66 10.57L21.9 14.97C22.52 15.35 22.52 16.25 21.9 16.63L14.66 21.03C14.02 21.42 13.2 20.95 13.2 20.2V11.4Z" fill="url(#nfAccentTop)" />
         </svg>
         <span class="brand-text">NOTFLIX</span>
       </button>
@@ -85,8 +87,8 @@
         <div class="empty-icon" aria-hidden="true">📺</div>
         <h2 id="emptyLibraryTitle">No TV folders added yet</h2>
         <p id="emptyLibraryDesc">
-          Point Notflix at any folder containing your DVD-ripped episodes. It automatically
-          organizes seasons and discs, detects show intros, and remembers exactly where you left off.
+          Point Notflix at any folder containing your personal, DRM-free video files. It automatically
+          organizes seasons and episodes, detects show intros, and remembers where you left off.
         </p>
         <button id="emptyAddBtn" class="btn btn-primary btn-lg" type="button">+ Add Your First TV Folder</button>
       </div>
@@ -622,23 +624,25 @@
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Authentication">
     <div class="auth-card">
       <div class="auth-brand">
-        <svg class="brand-logo" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <svg class="brand-logo" width="34" height="34" viewBox="0 0 32 32" fill="none" aria-hidden="true">
           <defs>
-            <linearGradient id="nfRibbonAuth" x1="6" y1="3" x2="26" y2="29" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#ff3b45" />
-              <stop offset="100%" stop-color="#b80d17" />
+            <linearGradient id="nfFrameAuth" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#23293d" />
+              <stop offset="100%" stop-color="#111521" />
             </linearGradient>
-            <linearGradient id="nfStemAuth" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#d4141e" />
-              <stop offset="100%" stop-color="#87060d" />
+            <linearGradient id="nfAccentAuth" x1="4" y1="5" x2="28" y2="27" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#ff6b4a" />
+              <stop offset="100%" stop-color="#f59e0b" />
             </linearGradient>
-            <filter id="nfFoldAuth" x="-20%" y="-10%" width="140%" height="120%">
-              <feDropShadow dx="0" dy="0" stdDeviation="1.4" flood-color="#000" flood-opacity="0.55" />
-            </filter>
           </defs>
-          <polygon points="5,3 11.5,3 11.5,29 5,29" fill="url(#nfStemAuth)" />
-          <polygon points="20.5,3 27,3 27,29 20.5,29" fill="url(#nfStemAuth)" />
-          <polygon points="5,3 12,3 27,29 20,29" fill="url(#nfRibbonAuth)" filter="url(#nfFoldAuth)" />
+          <rect x="2" y="4" width="28" height="24" rx="6.5" fill="url(#nfFrameAuth)" stroke="url(#nfAccentAuth)" stroke-width="1.6" />
+          <rect x="6.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="14.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="22.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="6.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="14.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <rect x="22.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+          <path d="M13.2 11.4C13.2 10.65 14.02 10.18 14.66 10.57L21.9 14.97C22.52 15.35 22.52 16.25 21.9 16.63L14.66 21.03C14.02 21.42 13.2 20.95 13.2 20.2V11.4Z" fill="url(#nfAccentAuth)" />
         </svg>
         <span class="brand-text">NOTFLIX</span>
       </div>
@@ -667,7 +671,7 @@
         </label>
         <label class="field">
           <span>Server Invite Passcode</span>
-          <input id="setupPasscodeInput" type="text" autocomplete="off" placeholder="Shared code friends use to register" />
+          <input id="setupPasscodeInput" type="text" autocomplete="off" placeholder="Shared invite code for authorized users" />
         </label>
         <button id="setupSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Admin Account</button>
       </form>

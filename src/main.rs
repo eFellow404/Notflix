@@ -1,4 +1,4 @@
-//! CLI entry point for Notflix — Local DVD-Rip TV Show Player.
+//! CLI entry point for Notflix — Personal Local Media Player.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use notflix::util::init_tracing;
 #[command(
     name = "notflix",
     version,
-    about = "Notflix — Local DVD-Rip TV Show Player"
+    about = "Notflix — Personal Local Media Player"
 )]
 struct Cli {
     /// Bind host (default: 127.0.0.1)

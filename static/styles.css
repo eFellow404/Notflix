@@ -144,20 +144,20 @@ html, body {
 .brand-logo {
   display: block;
   flex-shrink: 0;
-  filter: drop-shadow(0 3px 10px rgba(229, 9, 20, 0.42));
+  filter: drop-shadow(0 3px 10px rgba(255, 107, 74, 0.32));
   transition: transform var(--t-fast), filter var(--t-fast);
 }
 
 .brand-text {
-  font-size: 1.24rem;
+  font-size: 1.2rem;
   font-weight: 800;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.08em;
   transition: color var(--t-fast);
 }
 
 .brand:hover .brand-logo {
   transform: scale(1.06);
-  filter: drop-shadow(0 4px 14px rgba(255, 59, 69, 0.65));
+  filter: drop-shadow(0 4px 14px rgba(245, 158, 11, 0.5));
 }
 
 .brand:hover .brand-text { color: #fff; }

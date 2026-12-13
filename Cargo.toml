@@ -3,7 +3,7 @@ name = "notflix"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Lightweight local TV show player built for plain folders of DVD-ripped video files"
+description = "Lightweight local TV show and movie player built for plain folders of personal, DRM-free video files"
 license = "MIT"
 
 [dependencies]

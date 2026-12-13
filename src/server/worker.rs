@@ -1,15 +1,16 @@
-//! Proactive background library processor for intro/outro detection,
+//! Proactive background library processor for poster fetching, intro/outro detection,
 //! episode thumbnails, and seek-bar storyboard sprites even with zero connected clients.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::ffmpeg_bin::resolve_ffmpeg;
 use crate::media::{
-    find_existing_episode_thumbnail, find_or_generate_episode_thumbnail, load_cached_storyboard,
+    ensure_show_poster, find_existing_episode_thumbnail, find_or_generate_episode_thumbnail,
+    load_cached_storyboard, resolve_show_poster,
 };
 use crate::util::env_flag_enabled;
 
@@ -38,12 +39,80 @@ pub(super) fn spawn_background_processor(state: AppState) -> JoinHandle<()> {
     })
 }
 
+async fn ensure_missing_posters(state: &AppState) {
+    let Ok((db_dir, candidates)) = state
+        .with_store(|store| {
+            let db_dir = store.db_dir();
+            let all_shows = store.list_shows()?;
+            let mut missing = Vec::new();
+            for sum in all_shows {
+                let folder_path = PathBuf::from(&sum.show.folder_path);
+                if resolve_show_poster(&folder_path, &db_dir, &sum.show.id).is_some() {
+                    continue;
+                }
+                let sample_video = store.get_show(&sum.show.id)?.and_then(|(_, ll)| {
+                    ll.iter()
+                        .map(|ep| PathBuf::from(&ep.file_path))
+                        .find(|p| p.is_file())
+                });
+                missing.push((
+                    folder_path,
+                    sum.show.id,
+                    sum.show.name,
+                    sum.show.media_type,
+                    sample_video,
+                ));
+            }
+            Ok((db_dir, missing))
+        })
+        .await
+    else {
+        return;
+    };
+
+    let mut posters_ok = 0usize;
+    for (folder_path, show_id, show_name, media_type, sample_video) in candidates {
+        let dir = db_dir.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            ensure_show_poster(
+                &folder_path,
+                &dir,
+                &show_id,
+                &show_name,
+                &media_type,
+                sample_video.as_deref(),
+            )
+            .is_some()
+        })
+        .await
+        .unwrap_or(false);
+        if fetched {
+            posters_ok += 1;
+        }
+    }
+
+    if !state.quiet && posters_ok > 0 {
+        tracing::info!("Background processor: fetched/extracted {posters_ok} show poster(s)");
+    }
+}
+
 async fn run_background_pass(
     state: &AppState,
     failed_thumbs: &mut HashSet<String>,
     failed_storyboards: &mut HashSet<String>,
 ) {
-    // Pass 1: Detect intros & outros for unscanned multi-episode TV shows.
+    // Wait for any active background FFmpeg/ffprobe download before running media passes.
+    let ffmpeg_mgr = Arc::clone(&state.ffmpeg_manager);
+    let ffmpeg_ready = tokio::task::spawn_blocking(move || {
+        ffmpeg_mgr.wait_until_ready(Duration::from_secs(FFMPEG_WAIT_MAX_SECS as u64), true)
+    })
+    .await
+    .unwrap_or(false);
+
+    // Pass 1: Fetch online posters or extract fallback video frames for shows without posters.
+    ensure_missing_posters(state).await;
+
+    // Pass 2: Detect intros & outros for unscanned multi-episode TV shows.
     let Ok(shows) = state.with_store(|store| store.list_shows()).await else {
         return;
     };
@@ -62,13 +131,7 @@ async fn run_background_pass(
         }
     }
 
-    // Wait for any active background FFmpeg download before extracting media assets.
-    let mut waited = 0u32;
-    while state.ffmpeg_manager.is_downloading() && waited < FFMPEG_WAIT_MAX_SECS {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        waited += 1;
-    }
-    if resolve_ffmpeg().is_none() {
+    if !ffmpeg_ready {
         return;
     }
 
@@ -99,7 +162,7 @@ async fn run_background_pass(
         return;
     }
 
-    // Pass 2: Pre-generate missing episode thumbnails across all CPU cores.
+    // Pass 3: Pre-generate missing episode thumbnails across all CPU cores.
     let mut thumbs_ok = 0usize;
     let mut thumb_tasks: JoinSet<(String, bool)> = JoinSet::new();
     for (ep_id, path, _) in &episodes {
@@ -135,7 +198,7 @@ async fn run_background_pass(
         }
     }
 
-    // Pass 3: Pre-generate missing storyboard sprites using multi-core FFmpeg (`-threads 0`).
+    // Pass 4: Pre-generate missing storyboard sprites using multi-core FFmpeg (`-threads 0`).
     let mut storyboards_ok = 0usize;
     for (ep_id, path, dur) in episodes {
         if failed_storyboards.contains(&ep_id)

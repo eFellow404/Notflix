@@ -204,6 +204,55 @@ pub fn find_existing_episode_thumbnail(
     }
 }
 
+/// Extract a JPEG video frame into `output_path` by attempting each seek timestamp in `seeks`
+/// until one produces a valid JPEG, staging via a temporary file and atomically renaming into place.
+pub(super) fn extract_video_frame_jpeg(
+    video_path: &Path,
+    output_path: &Path,
+    seeks: &[&str],
+) -> bool {
+    if !video_path.is_file() || seeks.is_empty() {
+        return false;
+    }
+    let Some(ffmpeg_bin) = resolve_ffmpeg() else {
+        return false;
+    };
+    let parent = match output_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("frame");
+    let tmp_path = parent.join(format!(".{stem}.{}.tmp.jpg", Uuid::new_v4()));
+    let _guard = TempFileGuard::new(vec![tmp_path.clone()]);
+
+    let mut extracted = false;
+    for seek_ts in seeks {
+        let _ = std::fs::remove_file(&tmp_path);
+        match try_extract_thumbnail(&ffmpeg_bin, video_path, &tmp_path, seek_ts) {
+            ExtractResult::Ok => {
+                extracted = true;
+                break;
+            }
+            ExtractResult::FfmpegMissing => return false,
+            ExtractResult::Failed => {}
+        }
+    }
+
+    if !extracted {
+        return false;
+    }
+
+    atomic_rename_file(&tmp_path, output_path) || is_non_empty_file(output_path)
+}
+
 /// Return a sidecar episode thumbnail, a cached generated thumbnail, or extract a new
 /// JPEG frame into `cache_dir` via `ffmpeg`.
 pub fn find_or_generate_episode_thumbnail(
@@ -217,34 +266,11 @@ pub fn find_or_generate_episode_thumbnail(
 
     let safe_id = sanitize_episode_id(episode_id);
     let cached = cache_dir.join(format!("{safe_id}.jpg"));
-
-    // Step 3: Extract frame with ffmpeg into a unique temp file and atomically rename.
-    if !video_path.is_file() {
-        return None;
-    }
-    let ffmpeg_bin = resolve_ffmpeg()?;
-    std::fs::create_dir_all(cache_dir).ok()?;
-
-    let tmp_path = cache_dir.join(format!(".{safe_id}.{}.tmp.jpg", Uuid::new_v4()));
-    let _guard = TempFileGuard::new(vec![tmp_path.clone()]);
-    let extracted =
-        match try_extract_thumbnail(&ffmpeg_bin, video_path, &tmp_path, THUMB_PRIMARY_SEEK) {
-            ExtractResult::Ok => true,
-            ExtractResult::FfmpegMissing => false,
-            ExtractResult::Failed => {
-                let _ = std::fs::remove_file(&tmp_path);
-                matches!(
-                    try_extract_thumbnail(&ffmpeg_bin, video_path, &tmp_path, THUMB_FALLBACK_SEEK),
-                    ExtractResult::Ok
-                )
-            }
-        };
-
-    if !extracted {
-        return None;
-    }
-
-    if atomic_rename_file(&tmp_path, &cached) || is_non_empty_file(&cached) {
+    if extract_video_frame_jpeg(
+        video_path,
+        &cached,
+        &[THUMB_PRIMARY_SEEK, THUMB_FALLBACK_SEEK],
+    ) {
         Some(cached)
     } else {
         None

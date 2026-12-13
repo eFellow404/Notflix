@@ -2,6 +2,7 @@
 //! on-the-fly ffmpeg remuxing, and local artwork discovery.
 
 mod artwork;
+mod poster;
 mod preview;
 mod probe;
 mod streaming;
@@ -15,6 +16,10 @@ use crate::ffmpeg_bin::resolve_ffmpeg;
 pub use artwork::{
     find_existing_episode_thumbnail, find_or_generate_episode_thumbnail, find_show_poster,
     guess_image_mime,
+};
+pub use poster::{
+    clean_poster_search_title, ensure_show_poster, find_cached_show_poster,
+    invalidate_cached_show_poster, poster_cache_dir, resolve_show_poster, validate_image_magic,
 };
 pub use preview::{
     compute_storyboard_layout, extract_preview_frame_jpeg, generate_or_load_storyboard,

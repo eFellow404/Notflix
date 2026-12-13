@@ -3,17 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Notflix — Local TV Player</title>
+  <title>Notflix</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
       <button id="brandBtn" class="brand" type="button" title="Back to Library">
-        <span class="brand-mark">N</span>
+        <svg class="brand-logo" width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="nfRibbonTop" x1="6" y1="3" x2="26" y2="29" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#ff3b45" />
+              <stop offset="100%" stop-color="#b80d17" />
+            </linearGradient>
+            <linearGradient id="nfStemTop" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#d4141e" />
+              <stop offset="100%" stop-color="#87060d" />
+            </linearGradient>
+            <filter id="nfFoldTop" x="-20%" y="-10%" width="140%" height="120%">
+              <feDropShadow dx="0" dy="0" stdDeviation="1.4" flood-color="#000" flood-opacity="0.55" />
+            </filter>
+          </defs>
+          <polygon points="5,3 11.5,3 11.5,29 5,29" fill="url(#nfStemTop)" />
+          <polygon points="20.5,3 27,3 27,29 20.5,29" fill="url(#nfStemTop)" />
+          <polygon points="5,3 12,3 27,29 20,29" fill="url(#nfRibbonTop)" filter="url(#nfFoldTop)" />
+        </svg>
         <span class="brand-text">NOTFLIX</span>
       </button>
-      <span class="brand-tag">Local TV Library</span>
     </div>
     <div class="topbar-right">
       <button id="navLibraryBtn" class="btn btn-ghost hidden" type="button">← Library</button>
@@ -26,8 +42,6 @@
   <main class="main-shell">
     <!-- LIBRARY VIEW -->
     <section id="libraryView" class="view">
-      <div id="continueHero" class="hero hidden"></div>
-
       <section id="continueSection" class="continue-section hidden" aria-label="Continue Watching">
         <div class="continue-section-header">
           <h2>Continue Watching</h2>
@@ -36,10 +50,7 @@
       </section>
 
       <div id="libraryHeader" class="section-header hidden">
-        <div>
-          <h1 id="libraryHeading">Your TV Shows</h1>
-          <p id="librarySubtitle" class="muted">Automatically organized by season &amp; episode with resume playback.</p>
-        </div>
+        <h1 id="libraryHeading">Library</h1>
         <div class="library-header-right">
           <div id="libraryToolbar" class="library-toolbar hidden">
             <div id="libraryMediaFilterBar" class="media-filter-bar hidden" role="group" aria-label="Filter by media type">
@@ -48,17 +59,16 @@
               <button class="filter-pill" type="button" data-media-filter="movie" aria-pressed="false">Movies</button>
             </div>
             <div class="search-input-wrap">
-              <input id="librarySearchInput" type="search" placeholder="Filter shows…" aria-label="Filter shows" />
+              <input id="librarySearchInput" type="search" placeholder="Search library…" aria-label="Search library" />
             </div>
-            <select id="librarySortSelect" class="select-control" aria-label="Sort shows">
+            <select id="librarySortSelect" class="select-control" aria-label="Sort library">
               <option value="recent">Recently Watched</option>
-              <option value="alpha">Title (A–Z)</option>
-              <option value="progress">Most Watched</option>
+              <option value="alpha">Title A–Z</option>
             </select>
           </div>
           <div class="library-io-actions">
-            <button id="btnExportLibrary" class="btn btn-ghost btn-sm" type="button" title="Export watch history to JSON">↓ Export</button>
-            <button id="btnImportLibrary" class="btn btn-ghost btn-sm" type="button" title="Import watch history from JSON">↑ Import</button>
+            <button id="btnExportLibrary" class="btn btn-ghost btn-xs" type="button" title="Export watch history to JSON">↓ Export</button>
+            <button id="btnImportLibrary" class="btn btn-ghost btn-xs" type="button" title="Import watch history from JSON">↑ Import</button>
             <input id="importFileInput" type="file" accept=".json" class="hidden" />
           </div>
         </div>
@@ -88,8 +98,6 @@
         <div class="watch-title-group">
           <div class="watch-breadcrumb">
             <button id="watchShowLink" class="show-link-btn" type="button" title="Back to Library"></button>
-            <span class="sep">/</span>
-            <span id="watchPositionLabel" class="chain-pos"></span>
           </div>
           <div class="watch-ep-heading">
             <span id="watchEpCode" class="ep-code-badge"></span>
@@ -98,12 +106,8 @@
         </div>
 
         <div class="watch-actions">
-          <span id="saveStatusPill" class="save-status" aria-live="polite">Ready</span>
           <button id="prevEpBtn" class="btn btn-secondary btn-sm" type="button" title="Previous Episode (P)">
             ← Prev
-          </button>
-          <button id="restartEpBtn" class="btn btn-ghost btn-sm" type="button" title="Restart from 0:00 (R)">
-            ↺ Restart
           </button>
           <button id="nextEpBtn" class="btn btn-primary btn-sm" type="button" title="Next Episode (N)">
             Next Episode →
@@ -187,7 +191,7 @@
                   <button id="ctrlSubBtn" class="ctrl-btn ctrl-text ctrl-pill-toggle hidden" type="button" title="Subtitles (C)">CC</button>
                   <button id="ctrlAudioBtn" class="ctrl-btn ctrl-text ctrl-pill-toggle hidden" type="button" title="Audio Track">♪</button>
                   <button id="ctrlSpeedBtn" class="ctrl-btn ctrl-text" type="button" title="Playback speed">1×</button>
-                  <button id="ctrlAutoplayBtn" class="ctrl-btn ctrl-text ctrl-pill-toggle" type="button" title="Auto-play next episode when current finishes">Autoplay</button>
+                  <button id="ctrlAutoplayBtn" class="ctrl-btn ctrl-text ctrl-pill-toggle" type="button" aria-pressed="true" title="Auto-play next episode when current finishes">Autoplay: On</button>
                   <button id="ctrlNextEpBtn" class="ctrl-btn ctrl-text hidden" type="button" title="Next Episode (N)">Next Ep →</button>
                   <button id="ctrlFullscreenBtn" class="ctrl-btn" type="button" title="Fullscreen (F)" aria-label="Toggle Fullscreen"></button>
                 </div>
@@ -198,7 +202,6 @@
             <div id="playerErrorBanner" class="player-error hidden">
               <div class="player-error-title">Unable to play this video format in browser</div>
               <p id="playerErrorMsg"></p>
-              <code id="playerErrorPath"></code>
               <div class="player-error-actions">
                 <button id="btnFixAudioRemux" class="btn btn-primary btn-sm" type="button">Fix Audio (Remux)</button>
               </div>
@@ -208,15 +211,11 @@
           <!-- Compact Utility Strip beneath player -->
           <div class="utility-strip">
             <div class="utility-intro-group">
-              <span class="utility-label">Intro</span>
-              <span id="metaIntroStatus" class="utility-status">Not detected</span>
-              <div class="utility-btn-group">
-                <button id="detectIntrosBtn" class="btn btn-secondary btn-xs" type="button" title="Compare episodes to automatically find the show's intro">✦ Detect</button>
-                <button id="toggleIntroEditorBtn" class="btn btn-ghost btn-xs" type="button" title="Manually set or adjust this episode's intro">✎ Set</button>
-              </div>
+              <button id="toggleIntroEditorBtn" class="btn btn-ghost btn-xs" type="button" title="Manually set or adjust this episode's intro">✎ Intro</button>
+              <button id="detectIntrosBtn" class="btn btn-ghost btn-xs" type="button" title="Compare episodes to automatically detect the show's intro">↻ Re-scan Intro</button>
+              <span id="metaIntroStatus" class="utility-status hidden"></span>
             </div>
             <div class="utility-right-group">
-              <button id="toggleDetailsBtn" class="btn btn-ghost btn-xs" type="button" aria-expanded="false">ⓘ File Details</button>
               <button id="toggleShortcutsBtn" class="btn btn-ghost btn-xs" type="button" aria-expanded="false">⌨ Shortcuts</button>
             </div>
           </div>
@@ -247,24 +246,6 @@
             </div>
           </div>
 
-          <!-- Collapsible File & Ordering Details -->
-          <div id="detailsPanel" class="disclosure-panel hidden">
-            <div class="details-grid">
-              <div class="meta-item">
-                <span class="meta-label">File Path</span>
-                <span id="metaRelativePath" class="meta-value"></span>
-              </div>
-              <div class="meta-item">
-                <span class="meta-label">Detected Ordering</span>
-                <span id="metaSortReason" class="meta-value"></span>
-              </div>
-              <div class="meta-item">
-                <span class="meta-label">Adjacent Episodes</span>
-                <span id="metaAdjacent" class="meta-value"></span>
-              </div>
-            </div>
-          </div>
-
           <!-- Collapsible Keyboard Shortcuts Reference -->
           <div id="shortcutsPanel" class="disclosure-panel hidden">
             <div class="shortcuts-grid">
@@ -277,7 +258,6 @@
               <span><kbd>F</kbd> Fullscreen</span>
               <span><kbd>N</kbd> Next Episode</span>
               <span><kbd>P</kbd> Previous Episode</span>
-              <span><kbd>R</kbd> Restart Episode</span>
             </div>
           </div>
         </div>
@@ -285,10 +265,7 @@
         <!-- SEASON-BASED EPISODES SIDEBAR -->
         <aside class="episodes-sidebar">
           <div class="sidebar-header">
-            <div>
-              <h3>Episodes</h3>
-              <p id="sidebarSummary" class="muted small"></p>
-            </div>
+            <h3>Episodes</h3>
             <div class="sidebar-header-actions">
               <button id="rescanShowBtn" class="btn btn-secondary btn-xs" type="button" title="Check folder for added or removed video files">
                 ↻ Rescan
@@ -307,20 +284,7 @@
               <select id="seasonSelect" class="select-control season-select" aria-label="Select season"></select>
               <button id="nextSeasonBtn" class="icon-btn" type="button" title="Next season" aria-label="Next season">›</button>
             </div>
-          </div>
-
-          <!-- Season Progress & Actions Bar -->
-          <div id="seasonProgressBar" class="season-progress-bar hidden">
-            <div class="season-progress-top">
-              <span id="seasonProgressText" class="small muted"></span>
-              <div class="season-progress-actions">
-                <button id="jumpToCurrentBtn" class="btn-link hidden" type="button"></button>
-                <button id="markSeasonWatchedBtn" class="btn-link" type="button"></button>
-              </div>
-            </div>
-            <div class="progress-track">
-              <div id="seasonProgressFill" class="progress-fill"></div>
-            </div>
+            <button id="jumpToCurrentBtn" class="btn-link season-jump-btn hidden" type="button"></button>
           </div>
 
           <!-- Reorder Mode Banner -->
@@ -332,12 +296,11 @@
             </div>
           </div>
 
-          <!-- Episode Search & Unwatched Filter -->
+          <!-- Episode Search -->
           <div id="episodeFilterBar" class="episode-filter-bar">
             <div class="search-input-wrap flex-1">
-              <input id="episodeSearchInput" type="search" placeholder="Search all episodes…" aria-label="Search episodes" />
+              <input id="episodeSearchInput" type="search" placeholder="Search episodes…" aria-label="Search episodes" />
             </div>
-            <button id="unwatchedFilterBtn" class="filter-pill" type="button" aria-pressed="false" title="Show only unwatched episodes">Unwatched</button>
           </div>
 
           <div id="episodeList" class="episode-list"></div>
@@ -659,7 +622,24 @@
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Authentication">
     <div class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark">N</span>
+        <svg class="brand-logo" width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="nfRibbonAuth" x1="6" y1="3" x2="26" y2="29" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#ff3b45" />
+              <stop offset="100%" stop-color="#b80d17" />
+            </linearGradient>
+            <linearGradient id="nfStemAuth" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#d4141e" />
+              <stop offset="100%" stop-color="#87060d" />
+            </linearGradient>
+            <filter id="nfFoldAuth" x="-20%" y="-10%" width="140%" height="120%">
+              <feDropShadow dx="0" dy="0" stdDeviation="1.4" flood-color="#000" flood-opacity="0.55" />
+            </filter>
+          </defs>
+          <polygon points="5,3 11.5,3 11.5,29 5,29" fill="url(#nfStemAuth)" />
+          <polygon points="20.5,3 27,3 27,29 20.5,29" fill="url(#nfStemAuth)" />
+          <polygon points="5,3 12,3 27,29 20,29" fill="url(#nfRibbonAuth)" filter="url(#nfFoldAuth)" />
+        </svg>
         <span class="brand-text">NOTFLIX</span>
       </div>
       <p id="authSubtitle" class="auth-subtitle muted">Sign in to access your media library.</p>

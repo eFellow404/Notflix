@@ -4,10 +4,11 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use notflix::media::{
-    compute_storyboard_layout, find_or_generate_episode_thumbnail, find_show_poster,
-    guess_image_mime, is_browser_compatible_audio_codec, load_cached_storyboard,
-    parse_ffprobe_audio_streams, AudioTrack, StoryboardMeta, STORYBOARD_TILE_HEIGHT,
-    STORYBOARD_TILE_WIDTH,
+    clean_poster_search_title, compute_storyboard_layout, find_cached_show_poster,
+    find_or_generate_episode_thumbnail, find_show_poster, guess_image_mime,
+    invalidate_cached_show_poster, is_browser_compatible_audio_codec, load_cached_storyboard,
+    parse_ffprobe_audio_streams, poster_cache_dir, resolve_show_poster, validate_image_magic,
+    AudioTrack, StoryboardMeta, STORYBOARD_TILE_HEIGHT, STORYBOARD_TILE_WIDTH,
 };
 use notflix::subtitles::{discover_subtitles, load_subtitle_as_vtt, srt_to_vtt, SubtitleTrack};
 
@@ -450,4 +451,78 @@ fn load_cached_storyboard_validates_jpeg_and_metadata() {
     // Missing JSON -> None
     fs::remove_file(&json_path).unwrap();
     assert_eq!(load_cached_storyboard(cache_dir, "ep/01:test"), None);
+}
+
+#[test]
+fn poster_title_cleaning_magic_validation_and_cache_priority() {
+    // 1. Title cleaning & release year extraction
+    let (title, year) = clean_poster_search_title("Breaking.Bad.1080p.BluRay (2008)");
+    assert!(
+        title.trim().contains("Breaking Bad"),
+        "unexpected cleaned title: {title:?}"
+    );
+    assert_eq!(year, Some(2008));
+
+    assert_eq!(
+        clean_poster_search_title("The_Office_2005"),
+        ("The Office".to_string(), Some(2005))
+    );
+    assert_eq!(
+        clean_poster_search_title("Firefly"),
+        ("Firefly".to_string(), None)
+    );
+
+    // 2. Image magic byte validation
+    assert_eq!(
+        validate_image_magic(b"\xff\xd8\xff\xe0\x00\x10JFIF"),
+        Some("jpg")
+    );
+    assert_eq!(
+        validate_image_magic(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        Some("png")
+    );
+    assert_eq!(
+        validate_image_magic(b"RIFF\x00\x00\x00\x00WEBP"),
+        Some("webp")
+    );
+    assert_eq!(validate_image_magic(b"<html>"), None);
+    assert_eq!(validate_image_magic(b""), None);
+
+    // 3. Cache resolution, local priority, and invalidation
+    let dir = TempDir::new().unwrap();
+    let show_dir = dir.path().join("show");
+    let db_dir = dir.path().join("db");
+    fs::create_dir_all(&show_dir).unwrap();
+    fs::create_dir_all(&db_dir).unwrap();
+
+    assert_eq!(find_cached_show_poster(&db_dir, "show1"), None);
+    assert_eq!(resolve_show_poster(&show_dir, &db_dir, "show1"), None);
+
+    let cache_dir = poster_cache_dir(&db_dir);
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cached_jpg = cache_dir.join("show1.jpg");
+    fs::write(&cached_jpg, b"\xff\xd8\xff\xe0\x00\x10JFIF-cached").unwrap();
+    assert_eq!(
+        find_cached_show_poster(&db_dir, "show1"),
+        Some(cached_jpg.clone())
+    );
+    assert_eq!(
+        resolve_show_poster(&show_dir, &db_dir, "show1"),
+        Some(cached_jpg.clone())
+    );
+
+    // Local poster in the show folder always overrides cached poster
+    let local_png = show_dir.join("poster.png");
+    fs::write(&local_png, b"\x89PNG\r\n\x1a\nlocal-poster").unwrap();
+    assert_eq!(
+        resolve_show_poster(&show_dir, &db_dir, "show1"),
+        Some(local_png.clone())
+    );
+
+    // Removing local poster and invalidating cache deletes cached file and returns None
+    fs::remove_file(&local_png).unwrap();
+    invalidate_cached_show_poster(&db_dir, "show1");
+    assert!(!cached_jpg.exists());
+    assert_eq!(find_cached_show_poster(&db_dir, "show1"), None);
+    assert_eq!(resolve_show_poster(&show_dir, &db_dir, "show1"), None);
 }

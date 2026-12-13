@@ -5,7 +5,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequestParts, Path as AxumPath, Query, State};
@@ -20,7 +20,10 @@ use uuid::Uuid;
 use crate::error::{NotflixError, Result};
 use crate::intelligence::{is_video_extension, scan_and_order_folder};
 use crate::linked_list::LinkedListJson;
-use crate::storage::{NotflixStore, ShowSummary, UploadSessionRecord, UserRecord, UserScope};
+use crate::storage::{
+    validate_media_type, validate_visibility, NotflixStore, ShowSummary, UploadSessionRecord,
+    UserRecord, UserScope,
+};
 use crate::util::{canonicalize_clean, utc_now};
 
 use super::auth::resolve_scope;
@@ -39,6 +42,8 @@ const MAX_UPLOAD_FILE_BYTES: u64 = 50 * 1024 * 1024 * 1024; // 50 GiB
 const MAX_RELATIVE_PATH_SEGMENTS: usize = 8;
 const MAX_SHOW_SLUG_LEN: usize = 48;
 const STALE_UPLOAD_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+const UPLOAD_BATCH_CACHE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const UPLOAD_BATCH_CACHE_MAX_ENTRIES: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Batch Cache & Auth Extractor
@@ -54,8 +59,13 @@ pub(super) struct UploadBatchInfo {
     pub visibility: String,
 }
 
+struct CachedUploadBatch {
+    info: UploadBatchInfo,
+    inserted_at: Instant,
+}
+
 pub(super) struct UploadBatchCache {
-    batches: StdMutex<HashMap<(String, String), UploadBatchInfo>>,
+    batches: StdMutex<HashMap<(String, String), CachedUploadBatch>>,
 }
 
 impl UploadBatchCache {
@@ -65,6 +75,36 @@ impl UploadBatchCache {
         }
     }
 
+    fn prune_locked(map: &mut HashMap<(String, String), CachedUploadBatch>, now: Instant) {
+        map.retain(|_, entry| now.duration_since(entry.inserted_at) < UPLOAD_BATCH_CACHE_TTL);
+        while map.len() > UPLOAD_BATCH_CACHE_MAX_ENTRIES {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+    }
+
+    fn insert_locked(
+        map: &mut HashMap<(String, String), CachedUploadBatch>,
+        key: (String, String),
+        info: UploadBatchInfo,
+    ) {
+        let now = Instant::now();
+        map.insert(
+            key,
+            CachedUploadBatch {
+                info,
+                inserted_at: now,
+            },
+        );
+        Self::prune_locked(map, now);
+    }
+
     pub(super) fn get_or_load(
         &self,
         store: &NotflixStore,
@@ -72,8 +112,14 @@ impl UploadBatchCache {
         batch_id: &str,
     ) -> Result<Option<UploadBatchInfo>> {
         let key = (user_id.to_string(), batch_id.to_string());
-        if let Some(info) = lock_unpoisoned(&self.batches).get(&key).cloned() {
-            return Ok(Some(info));
+        {
+            let mut map = lock_unpoisoned(&self.batches);
+            if let Some(entry) = map.get(&key) {
+                if Instant::now().duration_since(entry.inserted_at) < UPLOAD_BATCH_CACHE_TTL {
+                    return Ok(Some(entry.info.clone()));
+                }
+                map.remove(&key);
+            }
         }
         let Some(rec) = store.find_upload_batch_meta(user_id, batch_id)? else {
             return Ok(None);
@@ -84,12 +130,16 @@ impl UploadBatchCache {
             media_type: rec.media_type,
             visibility: rec.visibility,
         };
-        lock_unpoisoned(&self.batches).insert(key, info.clone());
+        Self::insert_locked(&mut lock_unpoisoned(&self.batches), key, info.clone());
         Ok(Some(info))
     }
 
     pub(super) fn insert(&self, user_id: &str, batch_id: &str, info: UploadBatchInfo) {
-        lock_unpoisoned(&self.batches).insert((user_id.to_string(), batch_id.to_string()), info);
+        Self::insert_locked(
+            &mut lock_unpoisoned(&self.batches),
+            (user_id.to_string(), batch_id.to_string()),
+            info,
+        );
     }
 
     pub(super) fn insert_if_absent(
@@ -98,9 +148,22 @@ impl UploadBatchCache {
         batch_id: &str,
         make_info: impl FnOnce() -> UploadBatchInfo,
     ) {
-        lock_unpoisoned(&self.batches)
-            .entry((user_id.to_string(), batch_id.to_string()))
-            .or_insert_with(make_info);
+        let key = (user_id.to_string(), batch_id.to_string());
+        let mut map = lock_unpoisoned(&self.batches);
+        let now = Instant::now();
+        if let Some(entry) = map.get(&key) {
+            if now.duration_since(entry.inserted_at) < UPLOAD_BATCH_CACHE_TTL {
+                return;
+            }
+        }
+        map.insert(
+            key,
+            CachedUploadBatch {
+                info: make_info(),
+                inserted_at: now,
+            },
+        );
+        Self::prune_locked(&mut map, now);
     }
 
     pub(super) fn remove(&self, user_id: &str, batch_id: &str) {
@@ -213,26 +276,6 @@ pub(super) fn slugify_show_name(name: &str) -> String {
         "untitled".to_string()
     } else {
         trimmed.to_string()
-    }
-}
-
-fn validate_media_type(raw: &str) -> Result<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "tv" => Ok("tv"),
-        "movie" => Ok("movie"),
-        other => Err(NotflixError::BadRequest(format!(
-            "Invalid media_type '{other}': expected 'tv' or 'movie'"
-        ))),
-    }
-}
-
-fn validate_visibility(raw: &str) -> Result<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "shared" => Ok("shared"),
-        "private" => Ok("private"),
-        other => Err(NotflixError::BadRequest(format!(
-            "Invalid visibility '{other}': expected 'shared' or 'private'"
-        ))),
     }
 }
 

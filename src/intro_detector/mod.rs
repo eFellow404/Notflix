@@ -4,8 +4,8 @@
 //! 1. Container chapter markers (pure-Rust MKV/WebM EBML and MP4 `chpl` parsing via [`crate::chapters`]).
 //! 2. Server-side 8 kHz spectral+chroma acoustic fingerprinting + silence/subtitle boundary snapping
 //!    when `ffmpeg` is available (system `PATH` or auto-downloaded).
-//! 3. Server-side `16x12` YCbCr visual frame fingerprinting fallback when `ffmpeg` is available, plus
-//!    shared consensus matching that also accepts browser-extracted visual frame fingerprints.
+//! 3. Server-side `16x12` YCbCr visual frame fingerprinting fallback when `ffmpeg` is available,
+//!    paired with shared consensus matching across episodes.
 
 mod audio;
 mod matching;

@@ -10,17 +10,23 @@ export const ICONS = {
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 
-export const POSTER_GRADIENTS = [
-  "linear-gradient(135deg, #e50914, #831010)",
-  "linear-gradient(135deg, #2563eb, #1e3a8a)",
-  "linear-gradient(135deg, #059669, #064e3b)",
-  "linear-gradient(135deg, #d97706, #78350f)",
-  "linear-gradient(135deg, #7c3aed, #4c1d95)",
-  "linear-gradient(135deg, #db2777, #831843)",
-  "linear-gradient(135deg, #0891b2, #164e63)",
+const POSTER_GRADIENTS = [
+  "linear-gradient(155deg, #2d1419 0%, #160c10 100%)",
+  "linear-gradient(155deg, #162238 0%, #0d1320 100%)",
+  "linear-gradient(155deg, #122a24 0%, #0b1715 100%)",
+  "linear-gradient(155deg, #2d2114 0%, #16110c 100%)",
+  "linear-gradient(155deg, #221836 0%, #110d1c 100%)",
+  "linear-gradient(155deg, #2d1626 0%, #160c14 100%)",
+  "linear-gradient(155deg, #132833 0%, #0b151b 100%)",
 ];
 
 export const byId = (id) => document.getElementById(id);
+
+export function onById(id, event, fn, opts) {
+  const node = byId(id);
+  if (node) node.addEventListener(event, fn, opts);
+  return node;
+}
 
 export function encodePath(id) {
   return encodeURIComponent(String(id));

@@ -11,7 +11,7 @@ use common::{make_episode_vectors, perturb_vec, rand_vec, Rng};
 use http_body_util::BodyExt;
 use notflix::chapters as chapters_mod;
 use notflix::intro_detector::{
-    self as detector_mod, build_fingerprint, detect_intro_from_chapters,
+    self as detector_mod, build_fingerprint, detect_chapters_server, detect_intro_from_chapters,
     detect_outro_from_chapters, detect_show_intros_server, detect_show_outros_server,
     detect_show_server, detect_show_server_with_callbacks, discover_intro_template_default,
     discover_outro_template, extract_audio_analysis_from_pcm, extract_audio_fingerprint_from_pcm,
@@ -1633,4 +1633,60 @@ fn detect_show_server_with_callbacks_emits_batches_incrementally() {
     assert_eq!(batch_outros.len(), 2);
     assert!((batch_intros["ep1"].start_sec - 20.0).abs() < 1e-6);
     assert!((batch_outros["ep2"].start_sec - 1140.0).abs() < 1e-6);
+}
+
+#[test]
+fn partial_chapter_season_does_not_skip_remaining_episodes_when_chapters_incomplete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+
+    let ep1_path = base.join("ep1.mkv");
+    fs::write(
+        &ep1_path,
+        build_minimal_mkv_with_chapters(&[
+            (0.0, 10.0, "Cold Open"),
+            (10.0, 55.0, "Opening"),
+            (55.0, 1200.0, "Main Episode"),
+        ]),
+    )
+    .expect("write ep1 mkv");
+
+    let ep2_path = base.join("ep2.mkv");
+    fs::write(&ep2_path, build_minimal_mkv_with_chapters(&[])).expect("write ep2 mkv");
+
+    let inputs = vec![
+        ServerEpisodeInput {
+            id: "ep1".to_string(),
+            path: ep1_path.clone(),
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+        ServerEpisodeInput {
+            id: "ep2".to_string(),
+            path: ep2_path.clone(),
+            duration_sec: 1200.0,
+            season: Some(1),
+        },
+    ];
+
+    let chapters = detect_chapters_server(&inputs);
+    assert!(chapters.intros.contains_key("ep1"));
+    assert!(!chapters.intros.contains_key("ep2"));
+    assert!((chapters.intros["ep1"].start_sec - 10.0).abs() < 1e-6);
+    assert!((chapters.intros["ep1"].end_sec - 55.0).abs() < 1e-6);
+
+    let (detected, method) = detect_show_intros_server(
+        &[
+            ("ep1".to_string(), ep1_path, 1200.0),
+            ("ep2".to_string(), ep2_path, 1200.0),
+        ],
+        false,
+    );
+    assert_eq!(method, "chapters");
+    assert_eq!(detected.len(), 1);
+    let ep1_span = detected.get("ep1").expect("ep1 chapter intro");
+    assert!((ep1_span.start_sec - 10.0).abs() < 1e-6);
+    assert!((ep1_span.end_sec - 55.0).abs() < 1e-6);
+    assert_eq!(ep1_span.source, "chapters");
+    assert!(!detected.contains_key("ep2"));
 }

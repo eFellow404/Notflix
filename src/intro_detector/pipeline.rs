@@ -20,7 +20,7 @@ use super::refine::{
     guard_span_with_subtitles, load_episode_subtitle_cues, snap_span_to_silence, SubtitleCue,
 };
 use super::visual::{extract_tail_visual_fingerprint, extract_visual_fingerprint};
-use super::{round2, EpisodeFingerprint, IntroSpan};
+use super::{round2, EpisodeFingerprint, IntroSpan, IntroTemplate};
 
 const SHORT_EPISODE_CAP_MIN_DUR_SEC: f64 = 120.0;
 const SHORT_EPISODE_SCAN_FRACTION: f64 = 0.55;
@@ -314,7 +314,7 @@ fn detect_season_intros_audio<P>(
     on_progress: &mut P,
     intros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) -> HashMap<String, IntroSpan>
+) -> (HashMap<String, IntroSpan>, Option<IntroTemplate>)
 where
     P: FnMut(ServerScanProgress),
 {
@@ -363,7 +363,7 @@ where
     }
 
     let Some(tmpl) = template else {
-        return HashMap::new();
+        return (HashMap::new(), None);
     };
 
     let remaining_eps: Vec<&ServerEpisodeInput> = season_eps
@@ -449,7 +449,9 @@ where
         }
     }
 
-    refine_and_insert_matches(matched, ep_by_id, Some(&rms_by_id), sub_cache, intros)
+    let inserted =
+        refine_and_insert_matches(matched, ep_by_id, Some(&rms_by_id), sub_cache, intros);
+    (inserted, Some(tmpl))
 }
 
 fn detect_season_intros_visual<P>(
@@ -459,16 +461,16 @@ fn detect_season_intros_visual<P>(
     on_progress: &mut P,
     intros: &mut HashMap<String, IntroSpan>,
     sub_cache: &mut HashMap<String, Option<Vec<SubtitleCue>>>,
-) -> HashMap<String, IntroSpan>
+) -> (HashMap<String, IntroSpan>, Option<IntroTemplate>)
 where
     P: FnMut(ServerScanProgress),
 {
     let ref_indices = evenly_spaced_indices(season_eps.len(), MAX_REF_SAMPLE_COUNT);
-    let ref_set: HashSet<usize> = ref_indices.iter().copied().collect();
+    let mut tried_indices: HashSet<usize> = ref_indices.iter().copied().collect();
     let ref_eps: Vec<&ServerEpisodeInput> =
         ref_indices.iter().map(|&idx| season_eps[idx]).collect();
 
-    let ref_fps: Vec<EpisodeFingerprint> =
+    let mut ref_fps: Vec<EpisodeFingerprint> =
         parallel_map_with_progress(&ref_eps, max_workers, "visual_refs", on_progress, |ep| {
             let max_sec = intro_scan_max_sec(ep.duration_sec);
             extract_visual_fingerprint(
@@ -484,13 +486,46 @@ where
         .flatten()
         .collect();
 
-    let Some(tmpl) = discover_intro_template_default(&ref_fps) else {
-        return HashMap::new();
+    let mut template = discover_intro_template_default(&ref_fps);
+
+    if template.is_none() && season_eps.len() > MAX_REF_SAMPLE_COUNT {
+        let retry_indices =
+            pick_unvisited_evenly(season_eps.len(), &tried_indices, MAX_REF_RETRY_COUNT);
+        if !retry_indices.is_empty() {
+            for &idx in &retry_indices {
+                tried_indices.insert(idx);
+            }
+            let retry_eps: Vec<&ServerEpisodeInput> =
+                retry_indices.iter().map(|&idx| season_eps[idx]).collect();
+            let retry_fps = parallel_map_with_progress(
+                &retry_eps,
+                max_workers,
+                "visual_refs",
+                on_progress,
+                |ep| {
+                    let max_sec = intro_scan_max_sec(ep.duration_sec);
+                    extract_visual_fingerprint(
+                        &ep.path,
+                        &ep.id,
+                        0.0,
+                        max_sec,
+                        SERVER_VISUAL_STEP_SEC,
+                        ep.duration_sec,
+                    )
+                },
+            );
+            ref_fps.extend(retry_fps.into_iter().flatten());
+            template = discover_intro_template_default(&ref_fps);
+        }
+    }
+
+    let Some(tmpl) = template else {
+        return (HashMap::new(), None);
     };
 
     let mut matched = match_episodes_against_template(&ref_fps, &tmpl);
     if matched.is_empty() {
-        return HashMap::new();
+        return (HashMap::new(), None);
     }
 
     let mut ref_starts: Vec<f64> = matched.values().map(|s| s.start_sec).collect();
@@ -501,7 +536,7 @@ where
     let remaining_eps: Vec<&ServerEpisodeInput> = season_eps
         .iter()
         .enumerate()
-        .filter(|(idx, ep)| !ref_set.contains(idx) && !intros.contains_key(&ep.id))
+        .filter(|(idx, ep)| !tried_indices.contains(idx) && !intros.contains_key(&ep.id))
         .map(|(_, &ep)| ep)
         .collect();
 
@@ -557,7 +592,8 @@ where
         }
     }
 
-    refine_and_insert_matches(matched, ep_by_id, None, sub_cache, intros)
+    let inserted = refine_and_insert_matches(matched, ep_by_id, None, sub_cache, intros);
+    (inserted, Some(tmpl))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -587,7 +623,7 @@ where
 
     let matches = if eligible.len() > REF_SAMPLING_THRESHOLD {
         let ref_indices = evenly_spaced_indices(eligible.len(), MAX_REF_SAMPLE_COUNT);
-        let ref_set: HashSet<usize> = ref_indices.iter().copied().collect();
+        let mut tried_indices: HashSet<usize> = ref_indices.iter().copied().collect();
         let ref_eps: Vec<&ServerEpisodeInput> =
             ref_indices.iter().map(|&idx| eligible[idx]).collect();
 
@@ -599,17 +635,40 @@ where
             .flatten()
             .collect();
 
-        if all_fps.len() < 2 {
-            return HashMap::new();
+        let mut template = if all_fps.len() >= 2 {
+            discover_outro_template(&all_fps)
+        } else {
+            None
+        };
+
+        if template.is_none() && eligible.len() > MAX_REF_SAMPLE_COUNT {
+            let retry_indices =
+                pick_unvisited_evenly(eligible.len(), &tried_indices, MAX_REF_RETRY_COUNT);
+            if !retry_indices.is_empty() {
+                for &idx in &retry_indices {
+                    tried_indices.insert(idx);
+                }
+                let retry_eps: Vec<&ServerEpisodeInput> =
+                    retry_indices.iter().map(|&idx| eligible[idx]).collect();
+                let retry_fps =
+                    parallel_map_with_progress(&retry_eps, max_workers, phase, on_progress, |ep| {
+                        extract_fn(ep)
+                    });
+                all_fps.extend(retry_fps.into_iter().flatten());
+                if all_fps.len() >= 2 {
+                    template = discover_outro_template(&all_fps);
+                }
+            }
         }
-        let Some(tmpl) = discover_outro_template(&all_fps) else {
+
+        let Some(tmpl) = template else {
             return HashMap::new();
         };
 
         let remaining_eps: Vec<&ServerEpisodeInput> = eligible
             .iter()
             .enumerate()
-            .filter(|(idx, ep)| !ref_set.contains(idx) && !outros.contains_key(&ep.id))
+            .filter(|(idx, ep)| !tried_indices.contains(idx) && !outros.contains_key(&ep.id))
             .map(|(_, &ep)| ep)
             .collect();
         if !remaining_eps.is_empty() {
@@ -770,7 +829,16 @@ where
 
     if ffmpeg_ready {
         let mut sub_cache: HashMap<String, Option<Vec<SubtitleCue>>> = HashMap::new();
-        for season_eps in buckets.values() {
+        let mut discovered_audio_templates: Vec<(Option<i64>, IntroTemplate)> = Vec::new();
+        let mut discovered_visual_templates: Vec<(Option<i64>, IntroTemplate)> = Vec::new();
+        let mut ep_bucket: HashMap<&str, Option<i64>> = HashMap::new();
+        for (&bucket_key, season_eps) in &buckets {
+            for ep in season_eps {
+                ep_bucket.insert(ep.id.as_str(), bucket_key);
+            }
+        }
+
+        for (&bucket_key, season_eps) in &buckets {
             if season_eps.len() < 2 {
                 continue;
             }
@@ -782,8 +850,8 @@ where
                 .iter()
                 .filter(|ep| intros.contains_key(&ep.id))
                 .count();
-            if chapter_intros_in_season < (season_eps.len() / 2).max(1) {
-                let audio_added = detect_season_intros_audio(
+            if chapter_intros_in_season < season_eps.len() {
+                let (audio_added, audio_tmpl) = detect_season_intros_audio(
                     season_eps,
                     &ep_by_id,
                     max_workers,
@@ -791,13 +859,19 @@ where
                     &mut intros,
                     &mut sub_cache,
                 );
+                if let Some(tmpl) = audio_tmpl {
+                    discovered_audio_templates.push((bucket_key, tmpl));
+                }
                 if !audio_added.is_empty() {
                     used_audio = true;
                     season_new_intros.extend(audio_added);
                 }
-                let season_has_intro = season_eps.iter().any(|ep| intros.contains_key(&ep.id));
-                if !season_has_intro {
-                    let visual_added = detect_season_intros_visual(
+                let matched_in_season = season_eps
+                    .iter()
+                    .filter(|ep| intros.contains_key(&ep.id))
+                    .count();
+                if matched_in_season < (season_eps.len() / 2).max(1) {
+                    let (visual_added, visual_tmpl) = detect_season_intros_visual(
                         season_eps,
                         &ep_by_id,
                         max_workers,
@@ -805,6 +879,9 @@ where
                         &mut intros,
                         &mut sub_cache,
                     );
+                    if let Some(tmpl) = visual_tmpl {
+                        discovered_visual_templates.push((bucket_key, tmpl));
+                    }
                     if !visual_added.is_empty() {
                         used_visual = true;
                         season_new_intros.extend(visual_added);
@@ -826,6 +903,128 @@ where
                 );
                 if !season_new_outros.is_empty() {
                     on_batch(&HashMap::new(), &season_new_outros);
+                }
+            }
+        }
+
+        // Cross-season template matching for unmatched episodes and lone 1-episode seasons.
+        let all_ep_by_id: HashMap<&str, &ServerEpisodeInput> =
+            episodes.iter().map(|ep| (ep.id.as_str(), ep)).collect();
+
+        if !discovered_audio_templates.is_empty() {
+            let unmatched: Vec<&ServerEpisodeInput> = episodes
+                .iter()
+                .filter(|ep| {
+                    !intros.contains_key(&ep.id)
+                        && discovered_audio_templates.iter().any(|(b_key, _)| {
+                            ep_bucket.get(ep.id.as_str()).copied() != Some(*b_key)
+                        })
+                })
+                .collect();
+            if !unmatched.is_empty() {
+                let mut cross_rms: RmsEnvelopeMap = HashMap::new();
+                let mut cross_fps: Vec<EpisodeFingerprint> = Vec::with_capacity(unmatched.len());
+                extract_audio_batch(
+                    &unmatched,
+                    max_workers,
+                    "audio_match",
+                    &mut on_progress,
+                    &mut cross_rms,
+                    &mut cross_fps,
+                );
+                let mut best_matches: HashMap<String, IntroSpan> = HashMap::new();
+                for (b_key, tmpl) in &discovered_audio_templates {
+                    let candidates: Vec<EpisodeFingerprint> = cross_fps
+                        .iter()
+                        .filter(|fp| ep_bucket.get(fp.episode_id.as_str()).copied() != Some(*b_key))
+                        .cloned()
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    for (ep_id, span) in match_episodes_against_template(&candidates, tmpl) {
+                        match best_matches.get(&ep_id) {
+                            Some(prev) if prev.confidence >= span.confidence => {}
+                            _ => {
+                                best_matches.insert(ep_id, span);
+                            }
+                        }
+                    }
+                }
+                let cross_added = refine_and_insert_matches(
+                    best_matches,
+                    &all_ep_by_id,
+                    Some(&cross_rms),
+                    &mut sub_cache,
+                    &mut intros,
+                );
+                if !cross_added.is_empty() {
+                    used_audio = true;
+                    on_batch(&cross_added, &HashMap::new());
+                }
+            }
+        }
+
+        if !discovered_visual_templates.is_empty() {
+            let still_unmatched: Vec<&ServerEpisodeInput> = episodes
+                .iter()
+                .filter(|ep| {
+                    !intros.contains_key(&ep.id)
+                        && discovered_visual_templates.iter().any(|(b_key, _)| {
+                            ep_bucket.get(ep.id.as_str()).copied() != Some(*b_key)
+                        })
+                })
+                .collect();
+            if !still_unmatched.is_empty() {
+                let cross_fps: Vec<EpisodeFingerprint> = parallel_map_with_progress(
+                    &still_unmatched,
+                    max_workers,
+                    "visual_match",
+                    &mut on_progress,
+                    |ep| {
+                        let max_sec = intro_scan_max_sec(ep.duration_sec);
+                        extract_visual_fingerprint(
+                            &ep.path,
+                            &ep.id,
+                            0.0,
+                            max_sec,
+                            SERVER_VISUAL_STEP_SEC,
+                            ep.duration_sec,
+                        )
+                    },
+                )
+                .into_iter()
+                .flatten()
+                .collect();
+                let mut best_matches: HashMap<String, IntroSpan> = HashMap::new();
+                for (b_key, tmpl) in &discovered_visual_templates {
+                    let candidates: Vec<EpisodeFingerprint> = cross_fps
+                        .iter()
+                        .filter(|fp| ep_bucket.get(fp.episode_id.as_str()).copied() != Some(*b_key))
+                        .cloned()
+                        .collect();
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    for (ep_id, span) in match_episodes_against_template(&candidates, tmpl) {
+                        match best_matches.get(&ep_id) {
+                            Some(prev) if prev.confidence >= span.confidence => {}
+                            _ => {
+                                best_matches.insert(ep_id, span);
+                            }
+                        }
+                    }
+                }
+                let cross_added = refine_and_insert_matches(
+                    best_matches,
+                    &all_ep_by_id,
+                    None,
+                    &mut sub_cache,
+                    &mut intros,
+                );
+                if !cross_added.is_empty() {
+                    used_visual = true;
+                    on_batch(&cross_added, &HashMap::new());
                 }
             }
         }

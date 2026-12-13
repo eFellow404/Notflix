@@ -19,7 +19,7 @@ export function initPlayerTracks(hooks = {}) {
   trackCallbacks = { ...trackCallbacks, ...hooks };
 }
 
-export function readSubtitlePref() {
+function readSubtitlePref() {
   try {
     const raw = storageGet(SUBTITLE_PREF_KEY);
     if (!raw) return { enabled: false, lang: "" };
@@ -33,7 +33,7 @@ export function readSubtitlePref() {
   }
 }
 
-export function saveSubtitlePref(enabled, lang = "") {
+function saveSubtitlePref(enabled, lang = "") {
   storageSet(SUBTITLE_PREF_KEY, JSON.stringify({ enabled: Boolean(enabled), lang: lang || "" }));
 }
 
@@ -50,7 +50,6 @@ export function syncSubtitleTrackModes() {
   const hasSubs = state.subtitleTracks.length > 0;
   btn.classList.toggle("hidden", !hasSubs);
   const enabled = hasSubs && state.activeSubtitleIndex >= 0;
-  btn.classList.toggle("active", enabled);
   btn.classList.toggle("is-on", enabled);
   if (enabled) {
     const t = state.subtitleTracks[state.activeSubtitleIndex];
@@ -65,7 +64,6 @@ export function updateAudioButtonUI() {
   if (!btn) return;
   const showBtn = state.audioTracks.length > 1 || state.needsRemuxHint || state.remuxMode;
   btn.classList.toggle("hidden", !showBtn);
-  btn.classList.toggle("active", state.remuxMode);
   btn.classList.toggle("is-on", state.remuxMode);
   if (!showBtn) return;
 

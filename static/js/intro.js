@@ -5,10 +5,9 @@ import {
   formatTime,
   hasValidIntro,
   hasValidOutro,
+  onById,
   parseTimeInput,
-  pluralize,
   setError,
-  setHidden,
   showToast,
 } from "./utils.js";
 import {
@@ -24,13 +23,6 @@ let callbacks = {
   onIntroUpdated: () => {},
   onAfterSkipIntro: () => {},
   onSeekTo: null,
-};
-
-const INTRO_SOURCE_LABELS = {
-  chapters: "chapters",
-  audio: "audio match",
-  visual: "visual match",
-  manual: "manual",
 };
 
 const POLL_INTERVAL_MS = 1200;
@@ -65,7 +57,7 @@ function setScanningState(scanning) {
   const { detectIntrosBtn } = getDom();
   if (detectIntrosBtn) {
     detectIntrosBtn.disabled = state.introScanning;
-    detectIntrosBtn.textContent = state.introScanning ? "Scanning…" : "✦ Detect";
+    detectIntrosBtn.textContent = state.introScanning ? "Scanning…" : "↻ Re-scan Intro";
   }
 }
 
@@ -77,7 +69,7 @@ function seekVideo(target, opts = {}) {
   const { video } = getDom();
   if (callbacks.onSeekTo) {
     callbacks.onSeekTo(target, opts);
-  } else {
+  } else if (video) {
     video.currentTime = target;
     if (opts.autoPlay) video.play().catch(() => {});
   }
@@ -86,7 +78,7 @@ function seekVideo(target, opts = {}) {
 export function hideSkipIntro() {
   if (lastSkipVisible === false) return;
   lastSkipVisible = false;
-  getDom().skipIntroOverlay.classList.add("hidden");
+  getDom().skipIntroOverlay?.classList.add("hidden");
 }
 
 export function updateSeekIntroHighlight() {
@@ -94,15 +86,17 @@ export function updateSeekIntroHighlight() {
   const ep = state.currentEpisode;
   const dur = getEffectiveDuration(video);
 
-  if (!hasValidIntro(ep) || !Number.isFinite(dur) || dur <= 0) {
-    seekIntroRange.classList.add("hidden");
-  } else {
-    const startPct = Math.max(0, Math.min(100, (ep.intro_start_sec / dur) * 100));
-    const endPct = Math.max(startPct, Math.min(100, (ep.intro_end_sec / dur) * 100));
-    seekIntroRange.style.left = `${startPct}%`;
-    seekIntroRange.style.width = `${Math.max(0.6, endPct - startPct)}%`;
-    seekIntroRange.title = `Intro: ${formatTime(ep.intro_start_sec)} – ${formatTime(ep.intro_end_sec)}`;
-    seekIntroRange.classList.remove("hidden");
+  if (seekIntroRange) {
+    if (!hasValidIntro(ep) || !Number.isFinite(dur) || dur <= 0) {
+      seekIntroRange.classList.add("hidden");
+    } else {
+      const startPct = Math.max(0, Math.min(100, (ep.intro_start_sec / dur) * 100));
+      const endPct = Math.max(startPct, Math.min(100, (ep.intro_end_sec / dur) * 100));
+      seekIntroRange.style.left = `${startPct}%`;
+      seekIntroRange.style.width = `${Math.max(0.6, endPct - startPct)}%`;
+      seekIntroRange.title = `Intro: ${formatTime(ep.intro_start_sec)} – ${formatTime(ep.intro_end_sec)}`;
+      seekIntroRange.classList.remove("hidden");
+    }
   }
 
   if (seekOutroMarker) {
@@ -120,8 +114,9 @@ export function updateSeekIntroHighlight() {
 
 export function updateSkipIntroVisibility() {
   const { video, skipIntroOverlay, skipIntroTime, upNextCard } = getDom();
+  if (!skipIntroOverlay) return;
   const ep = state.currentEpisode;
-  const upNextVisible = !upNextCard.classList.contains("hidden");
+  const upNextVisible = Boolean(upNextCard && !upNextCard.classList.contains("hidden"));
   let shouldShow = false;
 
   if (hasValidIntro(ep) && !upNextVisible) {
@@ -130,7 +125,7 @@ export function updateSkipIntroVisibility() {
       Number.isFinite(cur) && cur >= ep.intro_start_sec && cur < ep.intro_end_sec - 0.5;
   }
 
-  if (shouldShow) {
+  if (shouldShow && skipIntroTime) {
     const nextText = `→ ${formatTime(ep.intro_end_sec)}`;
     if (nextText !== lastSkipTimeText) {
       lastSkipTimeText = nextText;
@@ -158,31 +153,36 @@ export function skipIntro() {
 }
 
 export function refreshIntroUI(statusOverride = null) {
-  const { metaIntroStatus, introStartInput, introEndInput, introEditorBar } = getDom();
+  const {
+    metaIntroStatus,
+    introStartInput,
+    introEndInput,
+    introEditorBar,
+    detectIntrosBtn,
+    toggleIntroEditorBtn,
+  } = getDom();
   const ep = state.currentEpisode;
   const canManage = state.activeShow?.can_manage !== false;
+  const hasMultipleEps = !state.linkedList || state.linkedList.episodes.length >= 2;
   const validIntro = hasValidIntro(ep);
 
-  setHidden(["detectIntrosBtn", "toggleIntroEditorBtn"], !canManage);
+  toggleIntroEditorBtn?.classList.toggle("hidden", !canManage);
+  detectIntrosBtn?.classList.toggle("hidden", !canManage || !hasMultipleEps);
   if (!canManage) introEditorBar?.classList.add("hidden");
   if (!state.introScanning) setScanningState(false);
 
-  if (statusOverride) {
-    metaIntroStatus.textContent = statusOverride;
-  } else if (validIntro) {
-    const srcLabel = INTRO_SOURCE_LABELS[ep.intro_source] || "detected";
-    const pct = ep.intro_confidence > 0 ? ` · ${Math.round(ep.intro_confidence * 100)}%` : "";
-    metaIntroStatus.textContent = `${formatTime(ep.intro_start_sec)} – ${formatTime(ep.intro_end_sec)} (${srcLabel}${pct})`;
-  } else if (state.linkedList && state.linkedList.episodes.length < 2) {
-    metaIntroStatus.textContent = canManage
-      ? "Single episode (click Set to add)"
-      : "Single episode";
-  } else {
-    metaIntroStatus.textContent = "Not detected yet";
+  if (metaIntroStatus) {
+    if (statusOverride) {
+      metaIntroStatus.textContent = statusOverride;
+      metaIntroStatus.classList.remove("hidden");
+    } else {
+      metaIntroStatus.textContent = "";
+      metaIntroStatus.classList.add("hidden");
+    }
   }
 
-  introStartInput.value = validIntro ? formatTime(ep.intro_start_sec) : "";
-  introEndInput.value = validIntro ? formatTime(ep.intro_end_sec) : "";
+  if (introStartInput) introStartInput.value = validIntro ? formatTime(ep.intro_start_sec) : "";
+  if (introEndInput) introEndInput.value = validIntro ? formatTime(ep.intro_end_sec) : "";
 
   lastSkipVisible = null;
   updateSeekIntroHighlight();
@@ -212,12 +212,9 @@ function notifyScanResult(res, { silent = false } = {}) {
   }
   const detectedCount = res.detected_count || 0;
   if (detectedCount > 0) {
-    showToast(
-      `Detected intro on ${pluralize(detectedCount, "episode")} (${res.method || "auto"})`,
-      "success"
-    );
+    showToast("Intro detected", "success");
   } else if (!silent) {
-    showToast("No shared intro found — click Set to mark it manually.");
+    showToast("No shared intro found — click Intro to mark it manually.");
   }
 }
 
@@ -232,16 +229,7 @@ function formatStatusText(status) {
       : "Downloading audio engine…";
   }
   const phase = status?.phase || "";
-  const total = Number(status?.total) || 0;
-  const completed = Number(status?.completed) || 0;
-  if (total > 0 && completed > 0) {
-    const base = phase || "Analyzing episodes";
-    if (base.includes(`${completed}/${total}`) || /\(\s*\d+\s*\/\s*\d+\s*\)/.test(base)) {
-      return base;
-    }
-    return `${base} (${completed}/${total})`;
-  }
-  return phase || "Analyzing episodes…";
+  return phase || "Scanning…";
 }
 
 async function pollIntroStatus(
@@ -297,7 +285,10 @@ async function pollIntroStatus(
       }
     }
   } finally {
-    if (token === state.introScanToken) setScanningState(false);
+    if (token === state.introScanToken) {
+      setScanningState(false);
+      refreshIntroUI();
+    }
   }
 }
 
@@ -315,7 +306,7 @@ export async function syncIntroScanStatus(showId) {
 
     const eps = state.linkedList?.episodes || [];
     const canManage = state.activeShow?.can_manage !== false;
-    if (!state.activeShow?.intro_scanned_at && !eps.some(hasValidIntro) && canManage) {
+    if (!state.activeShow?.intro_scanned_at && eps.length >= 2 && canManage) {
       await runIntroDetection(showId, { force: false, silent: true });
     }
   } catch {
@@ -327,7 +318,7 @@ async function runIntroDetection(showId, { force = false, silent = false } = {})
   const token = ++state.introScanToken;
 
   setScanningState(true);
-  refreshIntroUI("Starting intro detection…");
+  refreshIntroUI("Scanning…");
 
   try {
     const res = await api(`/api/shows/${encodePath(showId)}/detect-intros`, {
@@ -350,7 +341,10 @@ async function runIntroDetection(showId, { force = false, silent = false } = {})
       if (!silent) showToast(`Intro detection failed: ${err.message}`);
     }
   } finally {
-    if (token === state.introScanToken) setScanningState(false);
+    if (token === state.introScanToken) {
+      setScanningState(false);
+      refreshIntroUI();
+    }
   }
 }
 
@@ -360,8 +354,8 @@ async function saveManualIntro() {
   const { introEditorError, introStartInput, introEndInput } = getDom();
   setError(introEditorError, "");
 
-  const startSec = parseTimeInput(introStartInput.value);
-  const endSec = parseTimeInput(introEndInput.value);
+  const startSec = parseTimeInput(introStartInput?.value);
+  const endSec = parseTimeInput(introEndInput?.value);
   if (startSec === null || endSec === null || endSec <= startSec + 1) {
     setError(introEditorError, "Enter valid start & end times (e.g. 0:30 and 1:30).");
     return false;
@@ -385,7 +379,7 @@ async function saveManualIntro() {
 
 async function saveAndCloseEditor() {
   if (await saveManualIntro()) {
-    getDom().introEditorBar.classList.add("hidden");
+    getDom().introEditorBar?.classList.add("hidden");
   }
 }
 
@@ -397,27 +391,25 @@ export function initIntro(hooks = {}) {
     introEditorError,
     introStartInput,
     introEndInput,
-    detectIntrosBtn,
-    toggleIntroEditorBtn,
   } = getDom();
-  const skipIntroBtn = byId("skipIntroBtn");
 
-  skipIntroBtn.addEventListener("click", (ev) => {
+  const skipIntroBtn = onById("skipIntroBtn", "click", (ev) => {
     ev.stopPropagation();
-    skipIntroBtn.blur();
+    skipIntroBtn?.blur();
     skipIntro();
   });
 
-  detectIntrosBtn.addEventListener("click", () => {
+  onById("detectIntrosBtn", "click", () => {
     if (!state.activeShow || state.introScanning || state.activeShow.can_manage === false) return;
     runIntroDetection(state.activeShow.id, { force: false, silent: false });
   });
 
-  toggleIntroEditorBtn.addEventListener("click", () => {
+  onById("toggleIntroEditorBtn", "click", () => {
+    if (!introEditorBar) return;
     const willOpen = introEditorBar.classList.contains("hidden");
     introEditorBar.classList.toggle("hidden");
     setError(introEditorError, "");
-    if (willOpen && state.currentEpisode) {
+    if (willOpen && state.currentEpisode && introStartInput && introEndInput) {
       const ep = state.currentEpisode;
       const valid = hasValidIntro(ep);
       const curTime = getEffectiveTime(videoPlayer);
@@ -427,21 +419,21 @@ export function initIntro(hooks = {}) {
     }
   });
 
-  byId("closeIntroEditorBtn").addEventListener("click", () => {
-    introEditorBar.classList.add("hidden");
+  onById("closeIntroEditorBtn", "click", () => {
+    introEditorBar?.classList.add("hidden");
   });
 
-  byId("markIntroStartBtn").addEventListener("click", () => {
-    introStartInput.value = formatTime(getEffectiveTime(videoPlayer));
+  onById("markIntroStartBtn", "click", () => {
+    if (introStartInput) introStartInput.value = formatTime(getEffectiveTime(videoPlayer));
   });
 
-  byId("markIntroEndBtn").addEventListener("click", () => {
-    introEndInput.value = formatTime(getEffectiveTime(videoPlayer));
+  onById("markIntroEndBtn", "click", () => {
+    if (introEndInput) introEndInput.value = formatTime(getEffectiveTime(videoPlayer));
   });
 
-  byId("saveIntroBtn").addEventListener("click", saveAndCloseEditor);
+  onById("saveIntroBtn", "click", saveAndCloseEditor);
 
-  byId("testIntroBtn").addEventListener("click", async () => {
+  onById("testIntroBtn", "click", async () => {
     if (!(await saveManualIntro()) || !state.currentEpisode) return;
     const start = state.currentEpisode.intro_start_sec || 0;
     seekVideo(Math.max(0, start - 2), { autoPlay: true });
@@ -449,12 +441,12 @@ export function initIntro(hooks = {}) {
   });
 
   for (const input of [introStartInput, introEndInput]) {
-    input.addEventListener("keydown", (ev) => {
+    input?.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") saveAndCloseEditor();
     });
   }
 
-  byId("clearIntroBtn").addEventListener("click", async () => {
+  onById("clearIntroBtn", "click", async () => {
     const ep = state.currentEpisode;
     if (!ep) return;
     try {
@@ -463,7 +455,7 @@ export function initIntro(hooks = {}) {
         body: JSON.stringify({ clear: true }),
       });
       updateEpisodeInState(res.episode);
-      introEditorBar.classList.add("hidden");
+      introEditorBar?.classList.add("hidden");
       refreshIntroUI();
       callbacks.onIntroUpdated();
       showToast("Cleared intro for this episode");

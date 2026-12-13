@@ -383,7 +383,7 @@ fn multi_user_watch_state_isolation_and_rescan_preservation() {
 
     // Bulk mark watched for Bob doesn't affect Alice.
     store
-        .mark_show_watched_for(
+        .set_episodes_watched_for(
             &show.id,
             std::slice::from_ref(ep2_id),
             true,

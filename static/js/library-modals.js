@@ -166,10 +166,7 @@ async function confirmAddShow() {
     });
     state.lastAddedParent = state.browseParent || "";
     addModalHandle?.close();
-    showToast(
-      `Added "${res.show.name}" (${pluralize(res.linked_list.length, "episode")})`,
-      "success"
-    );
+    showToast(`Added "${res.show.name}"`, "success");
     await modalCallbacks.onLibraryChanged();
     if (res.linked_list.length > 0) {
       await modalCallbacks.onOpenShow(res.show.id, { autoPlay: false });

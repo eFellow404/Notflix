@@ -115,6 +115,8 @@ impl IntroJobStatus {
 struct JobEntry {
     gen: u64,
     chapters_checked: bool,
+    rescan_pending: bool,
+    rescan_force: bool,
     status: IntroJobStatus,
 }
 
@@ -153,6 +155,12 @@ impl IntroJobManager {
         lock_unpoisoned(&self.jobs).get(show_id).map(|e| e.gen) == Some(gen)
     }
 
+    fn is_rescan_pending(&self, show_id: &str, gen: u64) -> bool {
+        lock_unpoisoned(&self.jobs)
+            .get(show_id)
+            .is_some_and(|e| e.gen == gen && e.rescan_pending)
+    }
+
     fn mark_chapters_checked(&self, show_id: &str, gen: u64) {
         let mut jobs = lock_unpoisoned(&self.jobs);
         if let Some(entry) = jobs.get_mut(show_id) {
@@ -178,6 +186,8 @@ impl IntroJobManager {
             if let Some(entry) = jobs.get_mut(show_id) {
                 if entry.gen == gen {
                     entry.chapters_checked = true;
+                    entry.rescan_pending = false;
+                    entry.rescan_force = false;
                     entry.status = finished;
                     updated = true;
                 }
@@ -188,6 +198,40 @@ impl IntroJobManager {
         }
     }
 
+    /// Atomically finish the job if no rescan is queued, or consume the pending rescan flag
+    /// and return `Some(next_force)` so the worker loops over freshly loaded episodes.
+    fn try_finish_or_take_rescan(
+        &self,
+        show_id: &str,
+        gen: u64,
+        finished: IntroJobStatus,
+    ) -> Option<bool> {
+        let mut updated = false;
+        let mut next_rescan = None;
+        {
+            let mut jobs = lock_unpoisoned(&self.jobs);
+            if let Some(entry) = jobs.get_mut(show_id) {
+                if entry.gen == gen {
+                    if entry.rescan_pending {
+                        entry.rescan_pending = false;
+                        let next_force = entry.rescan_force;
+                        entry.rescan_force = false;
+                        entry.chapters_checked = false;
+                        next_rescan = Some(next_force);
+                    } else {
+                        entry.chapters_checked = true;
+                        entry.status = finished;
+                        updated = true;
+                    }
+                }
+            }
+        }
+        if updated {
+            self.done_notify.notify_waiters();
+        }
+        next_rescan
+    }
+
     pub(super) fn set_completed_sync(&self, status: IntroJobStatus) {
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         {
@@ -196,6 +240,8 @@ impl IntroJobManager {
                 JobEntry {
                     gen,
                     chapters_checked: true,
+                    rescan_pending: false,
+                    rescan_force: false,
                     status,
                 },
             );
@@ -258,10 +304,9 @@ fn chapters_sufficient(
     total: usize,
     ffmpeg_manager: &FfmpegManager,
 ) -> bool {
-    let min_intros = (total / 2).max(1);
-    let ffmpeg_unavailable = resolve_ffmpeg().is_none() && !ffmpeg_manager.is_downloading();
-    !chapters.intros.is_empty()
-        && chapters.intros.len() >= min_intros
+    let ffmpeg_unavailable = resolve_ffmpeg().is_none() && !ffmpeg_manager.is_any_downloading();
+    total > 0
+        && chapters.intros.len() >= total
         && (ffmpeg_unavailable || chapters.outros.len() >= total)
 }
 
@@ -272,13 +317,14 @@ async fn persist_show_detection(
     intros_map: HashMap<String, IntroSpan>,
     outros_map: HashMap<String, IntroSpan>,
     force: bool,
+    mark_scanned: bool,
 ) -> Result<Option<(ShowRecord, EpisodeLinkedList)>> {
     let sid = show_id.to_string();
     let scope = scope.cloned();
     state
         .with_store(move |store| {
             let Some((mut updated_show, mut updated_ll)) =
-                store.save_show_intros(&sid, &intros_map, !force, true)?
+                store.save_show_intros(&sid, &intros_map, !force, mark_scanned)?
             else {
                 return Ok(None);
             };
@@ -354,7 +400,7 @@ pub(super) fn enqueue_background_scan(
 fn enqueue_background_scan_with_chapters(
     state: &AppState,
     show_id: String,
-    mut precomputed_chapters: Option<ChapterScanResult>,
+    precomputed_chapters: Option<ChapterScanResult>,
     force: bool,
 ) -> IntroJobStatus {
     let (gen, initial) = {
@@ -364,6 +410,8 @@ fn enqueue_background_scan_with_chapters(
                 if precomputed_chapters.is_some() {
                     existing.chapters_checked = true;
                 }
+                existing.rescan_pending = true;
+                existing.rescan_force |= force;
                 return existing.status.clone();
             }
         }
@@ -374,6 +422,8 @@ fn enqueue_background_scan_with_chapters(
             JobEntry {
                 gen,
                 chapters_checked: precomputed_chapters.is_some(),
+                rescan_pending: false,
+                rescan_force: false,
                 status: initial.clone(),
             },
         );
@@ -394,208 +444,247 @@ fn enqueue_background_scan_with_chapters(
             }
         };
 
-        if !state.intro_jobs.is_current_gen(&show_id, gen) {
-            return;
-        }
+        let mut current_force = force;
+        let mut current_precomputed = precomputed_chapters;
 
-        let sid = show_id.clone();
-        let show_res = state.with_store(move |store| store.get_show(&sid)).await;
-        let (show, ll) = match show_res {
-            Ok(Some(pair)) => pair,
-            Ok(None) => {
-                state.intro_jobs.finish_if_gen(
-                    &show_id,
-                    gen,
-                    IntroJobStatus::done(show_id.clone(), 0, 0, 0, 0, "none", None),
-                );
+        loop {
+            if !state.intro_jobs.is_current_gen(&show_id, gen) {
                 return;
             }
-            Err(e) => {
-                state.intro_jobs.finish_if_gen(
-                    &show_id,
-                    gen,
-                    IntroJobStatus::error(show_id.clone(), 0, e.to_string()),
-                );
-                return;
-            }
-        };
 
-        if show.media_type == "movie" || ll.len() < 2 {
-            state.intro_jobs.finish_if_gen(
-                &show_id,
-                gen,
-                IntroJobStatus::done(show_id.clone(), 0, 0, 0, 0, "insufficient_episodes", None),
-            );
-            return;
-        }
-
-        let inputs = build_server_inputs(&ll);
-        let total = inputs.len();
-        state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
-            st.total = total;
-        });
-
-        // Parse chapters before waiting on an active ffmpeg download when not already scanned.
-        if precomputed_chapters.is_none() && state.ffmpeg_manager.is_downloading() {
-            let chapter_inputs = inputs.clone();
-            if let Ok(chapter_result) =
-                run_blocking(move || detect_chapters_server(&chapter_inputs)).await
-            {
-                if chapters_sufficient(&chapter_result, total, &state.ffmpeg_manager) {
-                    if !state.intro_jobs.is_current_gen(&show_id, gen) {
-                        return;
-                    }
-                    let detected_count = chapter_result.intros.len();
-                    let outro_detected_count = chapter_result.outros.len();
-                    let err = persist_show_detection(
-                        &state,
-                        &show_id,
-                        None,
-                        chapter_result.intros,
-                        chapter_result.outros,
-                        force,
-                    )
-                    .await
-                    .err()
-                    .map(|e| e.to_string());
+            let sid = show_id.clone();
+            let show_res = state.with_store(move |store| store.get_show(&sid)).await;
+            let (show, ll) = match show_res {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
                     state.intro_jobs.finish_if_gen(
                         &show_id,
                         gen,
-                        IntroJobStatus::done(
-                            show_id.clone(),
-                            total,
-                            total,
-                            detected_count,
-                            outro_detected_count,
-                            "chapters",
-                            err,
-                        ),
+                        IntroJobStatus::done(show_id.clone(), 0, 0, 0, 0, "none", None),
                     );
                     return;
                 }
-                precomputed_chapters = Some(chapter_result);
-                state.intro_jobs.mark_chapters_checked(&show_id, gen);
-            }
-        }
-
-        // Wait cleanly for an active background ffmpeg download if needed.
-        if state.ffmpeg_manager.is_downloading() {
-            let mut waited_secs = 0u32;
-            while state.ffmpeg_manager.is_downloading() && waited_secs < FFMPEG_WAIT_MAX_SECS {
-                if !state.intro_jobs.is_current_gen(&show_id, gen) {
+                Err(e) => {
+                    state.intro_jobs.finish_if_gen(
+                        &show_id,
+                        gen,
+                        IntroJobStatus::error(show_id.clone(), 0, e.to_string()),
+                    );
                     return;
                 }
+            };
+
+            if show.media_type == "movie" || ll.len() < 2 {
+                state.intro_jobs.finish_if_gen(
+                    &show_id,
+                    gen,
+                    IntroJobStatus::done(
+                        show_id.clone(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        "insufficient_episodes",
+                        None,
+                    ),
+                );
+                return;
+            }
+
+            let inputs = build_server_inputs(&ll);
+            let total = inputs.len();
+            state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
+                st.total = total;
+            });
+
+            // Parse chapters before waiting on an active ffmpeg download when not already scanned.
+            if current_precomputed.is_none() && state.ffmpeg_manager.is_any_downloading() {
+                let chapter_inputs = inputs.clone();
+                if let Ok(chapter_result) =
+                    run_blocking(move || detect_chapters_server(&chapter_inputs)).await
+                {
+                    if chapters_sufficient(&chapter_result, total, &state.ffmpeg_manager) {
+                        if !state.intro_jobs.is_current_gen(&show_id, gen) {
+                            return;
+                        }
+                        let detected_count = chapter_result.intros.len();
+                        let outro_detected_count = chapter_result.outros.len();
+                        let mark_scanned = !state.intro_jobs.is_rescan_pending(&show_id, gen);
+                        let err = persist_show_detection(
+                            &state,
+                            &show_id,
+                            None,
+                            chapter_result.intros,
+                            chapter_result.outros,
+                            current_force,
+                            mark_scanned,
+                        )
+                        .await
+                        .err()
+                        .map(|e| e.to_string());
+                        if let Some(next_force) = state.intro_jobs.try_finish_or_take_rescan(
+                            &show_id,
+                            gen,
+                            IntroJobStatus::done(
+                                show_id.clone(),
+                                total,
+                                total,
+                                detected_count,
+                                outro_detected_count,
+                                "chapters",
+                                err,
+                            ),
+                        ) {
+                            current_force = next_force;
+                            current_precomputed = None;
+                            continue;
+                        }
+                        return;
+                    }
+                    current_precomputed = Some(chapter_result);
+                    state.intro_jobs.mark_chapters_checked(&show_id, gen);
+                }
+            }
+
+            // Wait cleanly for any active background ffmpeg/ffprobe download if needed.
+            let ffmpeg_ready = if state.ffmpeg_manager.is_any_downloading() {
                 let pct = state.ffmpeg_manager.snapshot().progress_pct;
                 state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
                     st.phase = "Downloading audio engine…".to_string();
                     st.ffmpeg_downloading = true;
                     st.ffmpeg_progress = pct;
                 });
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                waited_secs += 1;
-            }
-            state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
-                st.ffmpeg_downloading = false;
-                st.ffmpeg_progress = None;
-            });
-        }
+                let mgr = Arc::clone(&state.ffmpeg_manager);
+                let ready = run_blocking(move || {
+                    mgr.wait_until_ready(Duration::from_secs(FFMPEG_WAIT_MAX_SECS as u64), true)
+                })
+                .await
+                .unwrap_or(false);
+                state.intro_jobs.update_status_if_gen(&show_id, gen, |st| {
+                    st.ffmpeg_downloading = false;
+                    st.ffmpeg_progress = None;
+                });
+                ready
+            } else {
+                resolve_ffmpeg().is_some()
+            };
 
-        if !state.intro_jobs.is_current_gen(&show_id, gen) {
-            return;
-        }
-
-        let max_workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .max(1);
-
-        let jobs = Arc::clone(&state.intro_jobs);
-        let store = state.store.clone();
-        let sid = show_id.clone();
-        let mut persisted_intros: HashSet<String> = HashSet::new();
-        let mut persisted_outros: HashSet<String> = HashSet::new();
-        let report_res = run_blocking(move || {
-            detect_show_server_with_callbacks(
-                &inputs,
-                precomputed_chapters,
-                true,
-                true,
-                max_workers,
-                |prog| {
-                    if prog.phase != "chapters" {
-                        jobs.mark_chapters_checked(&sid, gen);
-                    }
-                    let phase_label = friendly_phase_label(&prog.phase);
-                    jobs.update_status_if_gen(&sid, gen, |st| {
-                        st.phase = phase_label;
-                        st.completed = prog.completed;
-                        st.total = prog.total;
-                    });
-                },
-                |batch_intros, batch_outros| {
-                    if !jobs.is_current_gen(&sid, gen) {
-                        return;
-                    }
-                    if !batch_intros.is_empty()
-                        && store
-                            .save_show_intros(&sid, batch_intros, !force, false)
-                            .is_ok()
-                    {
-                        persisted_intros.extend(batch_intros.keys().cloned());
-                    }
-                    if !batch_outros.is_empty()
-                        && store.save_show_outros(&sid, batch_outros, !force).is_ok()
-                    {
-                        persisted_outros.extend(batch_outros.keys().cloned());
-                    }
-                    let intro_count = persisted_intros.len();
-                    let outro_count = persisted_outros.len();
-                    jobs.update_status_if_gen(&sid, gen, |st| {
-                        st.detected_count = intro_count;
-                        st.outro_detected_count = outro_count;
-                    });
-                },
-            )
-        })
-        .await;
-
-        let report = match report_res {
-            Ok(r) => r,
-            Err(e) => {
-                state.intro_jobs.finish_if_gen(
-                    &show_id,
-                    gen,
-                    IntroJobStatus::error(show_id.clone(), total, e.to_string()),
-                );
+            if !state.intro_jobs.is_current_gen(&show_id, gen) {
                 return;
             }
-        };
 
-        if !state.intro_jobs.is_current_gen(&show_id, gen) {
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .max(1);
+
+            let jobs = Arc::clone(&state.intro_jobs);
+            let store = state.store.clone();
+            let sid = show_id.clone();
+            let precomputed_for_pass = current_precomputed.take();
+            let pass_force = current_force;
+            let mut persisted_intros: HashSet<String> = HashSet::new();
+            let mut persisted_outros: HashSet<String> = HashSet::new();
+            let report_res = run_blocking(move || {
+                detect_show_server_with_callbacks(
+                    &inputs,
+                    precomputed_for_pass,
+                    true,
+                    true,
+                    max_workers,
+                    |prog| {
+                        if prog.phase != "chapters" {
+                            jobs.mark_chapters_checked(&sid, gen);
+                        }
+                        let phase_label = friendly_phase_label(&prog.phase);
+                        jobs.update_status_if_gen(&sid, gen, |st| {
+                            st.phase = phase_label;
+                            st.completed = prog.completed;
+                            st.total = prog.total;
+                        });
+                    },
+                    |batch_intros, batch_outros| {
+                        if !jobs.is_current_gen(&sid, gen) {
+                            return;
+                        }
+                        if !batch_intros.is_empty()
+                            && store
+                                .save_show_intros(&sid, batch_intros, !pass_force, false)
+                                .is_ok()
+                        {
+                            persisted_intros.extend(batch_intros.keys().cloned());
+                        }
+                        if !batch_outros.is_empty()
+                            && store
+                                .save_show_outros(&sid, batch_outros, !pass_force)
+                                .is_ok()
+                        {
+                            persisted_outros.extend(batch_outros.keys().cloned());
+                        }
+                        let intro_count = persisted_intros.len();
+                        let outro_count = persisted_outros.len();
+                        jobs.update_status_if_gen(&sid, gen, |st| {
+                            st.detected_count = intro_count;
+                            st.outro_detected_count = outro_count;
+                        });
+                    },
+                )
+            })
+            .await;
+
+            let report = match report_res {
+                Ok(r) => r,
+                Err(e) => {
+                    state.intro_jobs.finish_if_gen(
+                        &show_id,
+                        gen,
+                        IntroJobStatus::error(show_id.clone(), total, e.to_string()),
+                    );
+                    return;
+                }
+            };
+
+            if !state.intro_jobs.is_current_gen(&show_id, gen) {
+                return;
+            }
+
+            let detected_count = report.intros.len();
+            let outro_detected_count = report.outros.len();
+            let pending_before_persist = state.intro_jobs.is_rescan_pending(&show_id, gen);
+            let mark_scanned =
+                !pending_before_persist && (ffmpeg_ready || (total > 0 && detected_count >= total));
+            let err = persist_show_detection(
+                &state,
+                &show_id,
+                None,
+                report.intros,
+                report.outros,
+                current_force,
+                mark_scanned,
+            )
+            .await
+            .err()
+            .map(|e| e.to_string());
+
+            if let Some(next_force) = state.intro_jobs.try_finish_or_take_rescan(
+                &show_id,
+                gen,
+                IntroJobStatus::done(
+                    show_id.clone(),
+                    total,
+                    total,
+                    detected_count,
+                    outro_detected_count,
+                    report.method,
+                    err,
+                ),
+            ) {
+                current_force = next_force;
+                current_precomputed = None;
+                continue;
+            }
             return;
         }
-
-        let detected_count = report.intros.len();
-        let outro_detected_count = report.outros.len();
-        let err =
-            persist_show_detection(&state, &show_id, None, report.intros, report.outros, force)
-                .await
-                .err()
-                .map(|e| e.to_string());
-
-        state.intro_jobs.finish_if_gen(
-            &show_id,
-            gen,
-            IntroJobStatus::done(
-                show_id.clone(),
-                total,
-                total,
-                detected_count,
-                outro_detected_count,
-                report.method,
-                err,
-            ),
-        );
     });
 
     initial
@@ -632,8 +721,10 @@ pub(super) async fn handle_detect_intros(
         return Ok(detect_intros_response(show, ll, status));
     }
 
-    if let Some(existing) = state.intro_jobs.scanning_if_chapters_checked(&show_id) {
-        return Ok(detect_intros_response(show, ll, existing));
+    if !force {
+        if let Some(existing) = state.intro_jobs.scanning_if_chapters_checked(&show_id) {
+            return Ok(detect_intros_response(show, ll, existing));
+        }
     }
 
     let inputs = build_server_inputs(&ll);
@@ -651,6 +742,7 @@ pub(super) async fn handle_detect_intros(
             chapter_result.intros,
             chapter_result.outros,
             force,
+            true,
         )
         .await?
         .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;

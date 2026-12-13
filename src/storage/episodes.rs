@@ -387,18 +387,6 @@ impl NotflixStore {
         Ok(Some(ll))
     }
 
-    /// Alias for [`Self::set_episodes_watched_for`] to bulk-mark a show's episodes watched/unwatched.
-    pub fn mark_show_watched_for(
-        &self,
-        show_id: &str,
-        episode_ids: &[String],
-        watched: bool,
-        reset_position: bool,
-        scope: &UserScope,
-    ) -> Result<Option<EpisodeLinkedList>> {
-        self.set_episodes_watched_for(show_id, episode_ids, watched, reset_position, scope)
-    }
-
     /// Save or clear an episode's intro timestamp range.
     pub fn set_episode_intro(
         &self,

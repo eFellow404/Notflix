@@ -3,15 +3,11 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::Parser;
 use tokio::net::TcpListener;
 
-use notflix::ffmpeg_bin::{
-    auto_ffmpeg_enabled, default_ffmpeg_dir, resolve_ffmpeg_in, resolve_ffprobe_in, FfmpegManager,
-    DEFAULT_DOWNLOAD_TIMEOUT_SEC,
-};
+use notflix::ffmpeg_bin::init_ffmpeg_manager;
 use notflix::server::{build_router, AppState};
 use notflix::storage::{default_db_path, NotflixStore};
 use notflix::updater::{
@@ -19,6 +15,7 @@ use notflix::updater::{
     default_repo_dir, relaunch_updated_binary, should_relaunch_after_startup_update, UpdateResult,
     DEFAULT_FETCH_TIMEOUT_SEC,
 };
+use notflix::util::init_tracing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -78,18 +75,6 @@ fn auto_update_enabled(cli_disabled: bool) -> bool {
     notflix::util::env_flag_enabled("NOTFLIX_AUTO_UPDATE")
 }
 
-fn init_tracing(quiet: bool) {
-    if quiet {
-        return;
-    }
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_target(false)
-        .with_env_filter(filter)
-        .try_init();
-}
-
 fn maybe_run_startup_update(
     no_auto_update: bool,
     update_timeout: f64,
@@ -147,22 +132,6 @@ fn maybe_open_browser(no_open: bool, host: &str, actual_addr: SocketAddr, url: &
     notflix::open_browser(&browser_url);
 }
 
-fn init_ffmpeg_manager(no_ffmpeg_download: bool) -> Arc<FfmpegManager> {
-    if !auto_ffmpeg_enabled(no_ffmpeg_download) {
-        return Arc::new(FfmpegManager::new_disabled());
-    }
-    let manager = Arc::new(FfmpegManager::new());
-    let dir = default_ffmpeg_dir();
-    if resolve_ffmpeg_in(&dir).is_none() || resolve_ffprobe_in(&dir).is_none() {
-        manager.mark_downloading("Downloading ffmpeg/ffprobe...");
-        let bg_ffmpeg = Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || {
-            let _ = bg_ffmpeg.ensure_binaries(None, None, DEFAULT_DOWNLOAD_TIMEOUT_SEC);
-        });
-    }
-    manager
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -214,12 +183,14 @@ async fn main() -> ExitCode {
     let ffmpeg_manager = init_ffmpeg_manager(cli.no_ffmpeg_download);
     let state = AppState::new(store, cli.static_dir, None, startup_update, cli.quiet)
         .with_ffmpeg_manager(ffmpeg_manager);
+    let bg_processor = state.start_background_processor();
     let app = build_router(state);
 
-    if let Err(err) = axum::serve(listener, app)
+    let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
+        .await;
+    bg_processor.abort();
+    if let Err(err) = serve_res {
         eprintln!("Server error: {err}");
         return ExitCode::FAILURE;
     }

@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 
 use notflix::intro_detector::IntroSpan;
-use notflix::media::StoryboardMeta;
+use notflix::media::{poster_cache_dir, StoryboardMeta};
 use notflix::server::{build_router, AppState};
 use notflix::storage::NotflixStore;
 
@@ -969,4 +969,56 @@ async fn test_background_processor_scans_unscanned_shows_without_connections() {
         assert_eq!(ep.intro_source, "chapters");
         assert!((ep.outro_start_sec.unwrap() - 1140.0).abs() < 1e-6);
     }
+}
+
+#[tokio::test]
+async fn test_show_poster_serves_cached_poster_and_local_overrides() {
+    let srv = TestServer::start().await;
+    let (show_id, _) = srv.create_show("Cached Poster Show").await;
+
+    let cache_dir = poster_cache_dir(&srv.state.store.db_dir());
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cached_path = cache_dir.join(format!("{show_id}.jpg"));
+    let cached_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF-CACHED-POSTER-BYTES".to_vec();
+    fs::write(&cached_path, &cached_jpeg).unwrap();
+
+    // Cached poster sets has_poster=true and is served by /poster
+    let (status, shows) = srv.req_json("GET", "/api/shows", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(shows["shows"][0]["has_poster"], true);
+
+    let (status, headers, body) = srv
+        .raw_request("GET", &format!("/api/shows/{show_id}/poster"), &[], None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/jpeg")
+    );
+    assert_eq!(body, cached_jpeg);
+
+    // Local poster in the show folder always overrides the cached poster
+    let local_png = b"\x89PNG\r\n\x1a\nLOCAL-POSTER-BYTES".to_vec();
+    fs::write(srv.show_dir.join("poster.png"), &local_png).unwrap();
+
+    let (status, headers, body) = srv
+        .raw_request("GET", &format!("/api/shows/{show_id}/poster"), &[], None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/png")
+    );
+    assert_eq!(body, local_png);
+
+    // Deleting the show cleans up the cached poster file
+    let (status, _) = srv
+        .req_json("DELETE", &format!("/api/shows/{show_id}"), None)
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        !cached_path.exists(),
+        "expected cached poster at {} to be removed when show is deleted",
+        cached_path.display()
+    );
 }

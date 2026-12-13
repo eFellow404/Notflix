@@ -197,7 +197,7 @@ function populateExistingShowsDropdown(preselectId = null) {
       el(
         "option",
         { value: s.id, selected: Boolean(preselectId && s.id === preselectId) },
-        `${s.name} (${pluralize(s.episode_count || 0, "episode")})`
+        s.name
       )
     );
   }

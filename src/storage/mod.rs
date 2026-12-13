@@ -18,7 +18,7 @@ use crate::util::resolve_path;
 
 pub use history::{ExportEpisode, ExportShow, ImportSummary, WatchHistoryExport};
 pub use schema::{default_db_path, default_server_db_path, WATCHED_THRESHOLD};
-pub use shows::{RescanDiff, ShowRecord, ShowSummary};
+pub use shows::{validate_media_type, validate_visibility, RescanDiff, ShowRecord, ShowSummary};
 pub use uploads::UploadSessionRecord;
 pub use users::{validate_password, validate_username, UserRecord, UserRole, UserScope};
 

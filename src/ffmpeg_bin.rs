@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -537,6 +537,36 @@ impl FfmpegManager {
         state.status == "downloading" && !state.ffmpeg_available
     }
 
+    /// Return `true` while any managed download (`ffmpeg` or `ffprobe`) is in progress.
+    pub fn is_any_downloading(&self) -> bool {
+        let state = self.lock_state();
+        state.status == "downloading"
+    }
+
+    /// Block the current thread in 1-second intervals until any active download finishes
+    /// (waiting for `ffprobe` too when `wait_for_ffprobe` is `true`) or `max_wait` elapses,
+    /// then return whether `ffmpeg` is available.
+    pub fn wait_until_ready(&self, max_wait: Duration, wait_for_ffprobe: bool) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let still_downloading = if wait_for_ffprobe {
+                self.is_any_downloading()
+            } else {
+                self.is_downloading()
+            };
+            if !still_downloading {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_secs(1)));
+        }
+        resolve_ffmpeg_in(&self.effective_dir()).is_some()
+    }
+
     /// Transition status to `"downloading"` with 0% progress and the given message.
     pub fn mark_downloading(&self, message: impl Into<String>) {
         let mut state = self.lock_state();
@@ -708,6 +738,24 @@ impl FfmpegManager {
     }
 }
 
+/// Create an [`FfmpegManager`] and spawn a background download task when auto-download is enabled
+/// and either `ffmpeg` or `ffprobe` is missing.
+pub fn init_ffmpeg_manager(no_ffmpeg_download: bool) -> Arc<FfmpegManager> {
+    if !auto_ffmpeg_enabled(no_ffmpeg_download) {
+        return Arc::new(FfmpegManager::new_disabled());
+    }
+    let manager = Arc::new(FfmpegManager::new());
+    let dir = default_ffmpeg_dir();
+    if resolve_ffmpeg_in(&dir).is_none() || resolve_ffprobe_in(&dir).is_none() {
+        manager.mark_downloading("Downloading ffmpeg/ffprobe...");
+        let bg_ffmpeg = Arc::clone(&manager);
+        tokio::task::spawn_blocking(move || {
+            let _ = bg_ffmpeg.ensure_binaries(None, None, DEFAULT_DOWNLOAD_TIMEOUT_SEC);
+        });
+    }
+    manager
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,11 +783,32 @@ mod tests {
             st.ffprobe_available = false;
         }
         assert!(manager.is_downloading());
+        assert!(manager.is_any_downloading());
 
         {
             let mut st = manager.lock_state();
             st.ffmpeg_available = true;
         }
         assert!(!manager.is_downloading());
+        assert!(manager.is_any_downloading());
+
+        {
+            let mut st = manager.lock_state();
+            st.status = "ready".to_string();
+        }
+        assert!(!manager.is_any_downloading());
+    }
+
+    #[test]
+    fn manager_wait_until_ready_returns_immediately_when_idle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = FfmpegManager::with_dir(tmp.path().to_path_buf());
+        {
+            let mut st = manager.lock_state();
+            st.status = "ready".to_string();
+        }
+        let start = Instant::now();
+        let _ = manager.wait_until_ready(Duration::from_secs(5), true);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

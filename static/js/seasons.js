@@ -35,7 +35,6 @@ export function buildEpisodeGroups(episodes) {
         kind: "season",
         season: s,
         label: s === 0 ? "Specials" : `Season ${s}`,
-        shortLabel: s === 0 ? "Specials" : `S${s}`,
         showDiscDividers: distinctDiscs.size >= 2,
         episodes: eps,
       });
@@ -45,7 +44,6 @@ export function buildEpisodeGroups(episodes) {
         key: "other",
         kind: "other",
         label: "Other Episodes",
-        shortLabel: "Other",
         showDiscDividers: false,
         episodes: unassigned,
       });
@@ -58,7 +56,6 @@ export function buildEpisodeGroups(episodes) {
         kind: "disc",
         disc: d,
         label: `Disc ${d}`,
-        shortLabel: `Disc ${d}`,
         showDiscDividers: false,
         episodes: buckets.get(d),
       });
@@ -68,7 +65,6 @@ export function buildEpisodeGroups(episodes) {
         key: "other",
         kind: "other",
         label: "Other Episodes",
-        shortLabel: "Other",
         showDiscDividers: false,
         episodes: unassigned,
       });
@@ -78,7 +74,6 @@ export function buildEpisodeGroups(episodes) {
       key: "episodes",
       kind: "flat",
       label: "Episodes",
-      shortLabel: "Episodes",
       showDiscDividers: false,
       episodes: main,
     });
@@ -89,7 +84,6 @@ export function buildEpisodeGroups(episodes) {
       key: "extras",
       kind: "extras",
       label: "Extras",
-      shortLabel: "Extras",
       showDiscDividers: false,
       episodes: extras,
     });
@@ -116,32 +110,4 @@ export function compactEpisodeBadge(ep, groupKind, isGlobalList) {
     return `T${String(ep.episode_number).padStart(2, "0")}`;
   }
   return ep.display_code;
-}
-
-export function describeEpisodePosition(ep, linkedList, episodeGroups = []) {
-  if (!ep || !linkedList) return "";
-  const total = linkedList.length;
-  const idx = (ep.index ?? 0) + 1;
-  if (ep.is_extra) return `Extra · #${idx} of ${total}`;
-
-  if (ep.season !== null && ep.season !== undefined) {
-    const sLabel = ep.season === 0 ? "Specials" : `Season ${ep.season}`;
-    const group = episodeGroups.find((g) => g.key === `season:${ep.season}`);
-    if (group) {
-      const localPos = group.episodes.findIndex((e) => e.id === ep.id) + 1;
-      return `${sLabel} · Episode ${localPos} of ${group.episodes.length}`;
-    }
-    return `${sLabel} · Episode ${idx} of ${total}`;
-  }
-
-  if (ep.disc !== null && ep.disc !== undefined) {
-    const group = episodeGroups.find((g) => g.key === `disc:${ep.disc}`);
-    if (group) {
-      const localPos = group.episodes.findIndex((e) => e.id === ep.id) + 1;
-      return `Disc ${ep.disc} · Track ${localPos} of ${group.episodes.length}`;
-    }
-    return `Disc ${ep.disc}`;
-  }
-
-  return `Episode ${idx} of ${total}`;
 }

@@ -718,3 +718,78 @@ fn watch_history_export_and_cross_os_import_roundtrip() {
     assert!((reloaded_eps[1].position_sec - 412.25).abs() < 1e-6);
     assert!((reloaded_eps[1].duration_sec - 1450.0).abs() < 1e-6);
 }
+
+#[test]
+fn rescan_adding_new_episodes_clears_intro_scanned_at() {
+    let tmp = tempdir().expect("tempdir");
+    let base = tmp.path();
+    let show_dir = base.join("GrowingShow");
+    create_show_folder(&show_dir, &["S01E01.mp4", "S01E02.mp4"]);
+
+    let store = NotflixStore::new(Some(base.join("growing.db"))).expect("create store");
+    let (show, ll) = store
+        .add_show(show_dir.to_str().unwrap(), Some("Growing Show"))
+        .expect("add show");
+    let eps = ll.to_vec();
+    let (ep1, ep2) = (&eps[0], &eps[1]);
+
+    let mut intros = HashMap::new();
+    intros.insert(
+        ep1.id.clone(),
+        IntroSpan {
+            start_sec: 15.0,
+            end_sec: 75.0,
+            confidence: 0.94,
+            source: "audio".to_string(),
+        },
+    );
+    intros.insert(
+        ep2.id.clone(),
+        IntroSpan {
+            start_sec: 22.0,
+            end_sec: 82.0,
+            confidence: 0.93,
+            source: "audio".to_string(),
+        },
+    );
+
+    let (scanned_show, _) = store
+        .save_show_intros(&show.id, &intros, true, true)
+        .expect("save intros")
+        .expect("show exists");
+    assert!(scanned_show.intro_scanned_at.is_some());
+
+    // Rescan with no new files keeps intro_scanned_at intact
+    let (unchanged_show, _, unchanged_diff) = store
+        .rescan_show(&show.id, false)
+        .expect("rescan unchanged")
+        .expect("show exists");
+    assert_eq!(unchanged_diff.added, 0);
+    assert!(unchanged_show.intro_scanned_at.is_some());
+
+    // Adding a new episode clears intro_scanned_at while preserving existing intro markers
+    fs::write(show_dir.join("S01E03.mp4"), b"new episode").expect("write ep3");
+    let (_, _, added_diff) = store
+        .rescan_show(&show.id, false)
+        .expect("rescan with new ep")
+        .expect("show exists");
+    assert_eq!(added_diff.added, 1);
+
+    let (reloaded_show, reloaded_ll) = store
+        .get_show(&show.id)
+        .expect("get_show")
+        .expect("show exists");
+    assert!(
+        reloaded_show.intro_scanned_at.is_none(),
+        "expected intro_scanned_at to be cleared after adding episodes"
+    );
+    assert_eq!(reloaded_ll.len(), 3);
+
+    let r1 = reloaded_ll.get(&ep1.id).expect("ep1 after rescan");
+    assert!((r1.intro_start_sec.unwrap_or(0.0) - 15.0).abs() < 1e-6);
+    assert!((r1.intro_end_sec.unwrap_or(0.0) - 75.0).abs() < 1e-6);
+
+    let r2 = reloaded_ll.get(&ep2.id).expect("ep2 after rescan");
+    assert!((r2.intro_start_sec.unwrap_or(0.0) - 22.0).abs() < 1e-6);
+    assert!((r2.intro_end_sec.unwrap_or(0.0) - 82.0).abs() < 1e-6);
+}

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::error::{NotflixError, Result};
 use crate::intelligence::is_video_extension;
-use crate::media::{find_show_poster, guess_image_mime};
+use crate::media::{guess_image_mime, invalidate_cached_show_poster, resolve_show_poster};
 use crate::storage::{NotflixStore, UserScope, WatchHistoryExport};
 use crate::util::{canonicalize_clean, expand_tilde_str, resolve_path};
 
@@ -283,17 +283,11 @@ pub(super) async fn handle_get_show(
     Query(query): Query<ShowDetailQuery>,
 ) -> Result<Response> {
     let autosync = matches!(query.autosync.as_deref(), Some("1" | "true" | "yes"));
-    let payload = state
+    let (show, ll, diff) = state
         .with_store(move |store| {
             if autosync {
                 match store.rescan_show_for(&show_id, false, &scope) {
-                    Ok(Some((show, ll, diff))) => {
-                        return Ok(json!({
-                            "show": show,
-                            "linked_list": ll.to_json(),
-                            "diff": diff,
-                        }));
-                    }
+                    Ok(Some((show, ll, diff))) => return Ok((show, ll, Some(diff))),
                     Ok(None) | Err(NotflixError::NotFound(_)) | Err(NotflixError::Forbidden(_)) => {
                     }
                     Err(e) => return Err(e),
@@ -303,9 +297,38 @@ pub(super) async fn handle_get_show(
             let (show, ll) = store
                 .get_show_for(&show_id, &scope)?
                 .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-            Ok(json!({ "show": show, "linked_list": ll.to_json() }))
+            Ok((show, ll, None))
         })
         .await?;
+
+    let is_multi_ep_tv = show.media_type != "movie" && ll.len() >= 2;
+    let mut notify_bg = false;
+    if let Some(ref d) = diff {
+        if d.added > 0 {
+            if is_multi_ep_tv {
+                intros::enqueue_background_scan(&state, show.id.clone(), false);
+            }
+            notify_bg = true;
+        }
+    }
+    if show.intro_scanned_at.is_none() && is_multi_ep_tv {
+        notify_bg = true;
+    }
+    if notify_bg {
+        state.notify_background_processor();
+    }
+
+    let payload = match diff {
+        Some(d) => json!({
+            "show": show,
+            "linked_list": ll.to_json(),
+            "diff": d,
+        }),
+        None => json!({
+            "show": show,
+            "linked_list": ll.to_json(),
+        }),
+    };
 
     Ok(json_no_store(StatusCode::OK, payload))
 }
@@ -323,16 +346,42 @@ pub(super) async fn handle_rename_show(
         ));
     }
 
-    let updated = state
-        .store
-        .update_show_meta_for(
-            &show_id,
-            req.name.as_deref(),
-            req.visibility.as_deref(),
-            req.media_type.as_deref(),
-            &scope,
-        )?
-        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+    let sid = show_id.clone();
+    let (updated, meta_changed, became_tv_multi_ep) = state
+        .with_store(move |store| {
+            let prev = store.get_show_for(&sid, &scope)?;
+            let updated = store
+                .update_show_meta_for(
+                    &sid,
+                    req.name.as_deref(),
+                    req.visibility.as_deref(),
+                    req.media_type.as_deref(),
+                    &scope,
+                )?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            let name_changed = prev
+                .as_ref()
+                .map_or(req.name.is_some(), |(p, _)| p.name != updated.name);
+            let media_type_changed = prev.as_ref().map_or(req.media_type.is_some(), |(p, _)| {
+                p.media_type != updated.media_type
+            });
+            let became_tv = prev.as_ref().is_some_and(|(p, ll)| {
+                p.media_type == "movie" && updated.media_type == "tv" && ll.len() >= 2
+            });
+            if name_changed || media_type_changed {
+                let db_dir = store.db_dir();
+                invalidate_cached_show_poster(&db_dir, &sid);
+            }
+            Ok((updated, name_changed || media_type_changed, became_tv))
+        })
+        .await?;
+
+    if meta_changed {
+        state.notify_background_processor();
+    }
+    if became_tv_multi_ep {
+        intros::enqueue_background_scan(&state, show_id, false);
+    }
 
     Ok(json_no_store(StatusCode::OK, json!({ "show": updated })))
 }
@@ -342,10 +391,17 @@ pub(super) async fn handle_delete_show(
     AuthScope(scope): AuthScope,
     AxumPath(show_id): AxumPath<String>,
 ) -> Result<Response> {
+    let sid = show_id.clone();
     let deleted_show = state
-        .store
-        .delete_show_for(&show_id, &scope)?
-        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+        .with_store(move |store| {
+            let deleted = store
+                .delete_show_for(&sid, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            let db_dir = store.db_dir();
+            invalidate_cached_show_poster(&db_dir, &sid);
+            Ok(deleted)
+        })
+        .await?;
     state.intro_jobs.remove(&show_id);
 
     if deleted_show.is_managed_upload {
@@ -403,7 +459,10 @@ pub(super) async fn handle_next_episode(
     body: Bytes,
 ) -> Result<Response> {
     let _: EmptyReq = parse_json(&body)?;
-    handle_step(&state.store, &show_id, true, &scope)
+    let payload = state
+        .with_store(move |store| handle_step(store, &show_id, true, &scope))
+        .await?;
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_prev_episode(
@@ -413,7 +472,10 @@ pub(super) async fn handle_prev_episode(
     body: Bytes,
 ) -> Result<Response> {
     let _: EmptyReq = parse_json(&body)?;
-    handle_step(&state.store, &show_id, false, &scope)
+    let payload = state
+        .with_store(move |store| handle_step(store, &show_id, false, &scope))
+        .await?;
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 fn handle_step(
@@ -421,7 +483,7 @@ fn handle_step(
     show_id: &str,
     forward: bool,
     scope: &UserScope,
-) -> Result<Response> {
+) -> Result<Value> {
     let boundary_key = if forward { "at_end" } else { "at_start" };
     let res = if forward {
         store.advance_next_for(show_id, scope)?
@@ -433,14 +495,11 @@ fn handle_step(
         let (_, ll) = store
             .get_show_for(show_id, scope)?
             .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-        return Ok(json_no_store(
-            StatusCode::OK,
-            json!({
-                "episode": Value::Null,
-                boundary_key: true,
-                "linked_list": ll.to_json(),
-            }),
-        ));
+        return Ok(json!({
+            "episode": Value::Null,
+            boundary_key: true,
+            "linked_list": ll.to_json(),
+        }));
     };
 
     let at_boundary = if forward {
@@ -450,14 +509,11 @@ fn handle_step(
     };
     let ep_json = ll.node_to_json(&node.id, ll.index_of(&node.id));
 
-    Ok(json_no_store(
-        StatusCode::OK,
-        json!({
-            "episode": ep_json,
-            boundary_key: at_boundary,
-            "linked_list": ll.to_json(),
-        }),
-    ))
+    Ok(json!({
+        "episode": ep_json,
+        boundary_key: at_boundary,
+        "linked_list": ll.to_json(),
+    }))
 }
 
 pub(super) async fn handle_select_episode(
@@ -470,20 +526,20 @@ pub(super) async fn handle_select_episode(
     let episode_id = opt_trimmed(req.episode_id)
         .ok_or_else(|| NotflixError::BadRequest("episode_id is required".to_string()))?;
 
-    let node = state
-        .store
-        .select_episode_for(&show_id, &episode_id, &scope)?
-        .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))?;
-    let (_, ll) = state
-        .store
-        .get_show_for(&show_id, &scope)?
-        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-    let ep_json = ll.node_to_json(&node.id, ll.index_of(&node.id));
+    let payload = state
+        .with_store(move |store| {
+            let node = store
+                .select_episode_for(&show_id, &episode_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))?;
+            let (_, ll) = store
+                .get_show_for(&show_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+            let ep_json = ll.node_to_json(&node.id, ll.index_of(&node.id));
+            Ok(json!({ "episode": ep_json, "linked_list": ll.to_json() }))
+        })
+        .await?;
 
-    Ok(json_no_store(
-        StatusCode::OK,
-        json!({ "episode": ep_json, "linked_list": ll.to_json() }),
-    ))
+    Ok(json_no_store(StatusCode::OK, payload))
 }
 
 pub(super) async fn handle_reorder_episode(
@@ -501,9 +557,12 @@ pub(super) async fn handle_reorder_episode(
     };
 
     let ll = state
-        .store
-        .reorder_episode_for(&show_id, &episode_id, target_idx as isize, &scope)?
-        .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))?;
+        .with_store(move |store| {
+            store
+                .reorder_episode_for(&show_id, &episode_id, target_idx as isize, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show or episode not found".to_string()))
+        })
+        .await?;
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "linked_list": ll.to_json() }),
@@ -530,17 +589,16 @@ pub(super) async fn handle_bulk_watched(
             other => other.to_string(),
         })
         .collect();
+    let watched = req.watched.unwrap_or(true);
+    let reset_position = req.reset_position.unwrap_or(false);
 
     let ll = state
-        .store
-        .set_episodes_watched_for(
-            &show_id,
-            &episode_ids,
-            req.watched.unwrap_or(true),
-            req.reset_position.unwrap_or(false),
-            &scope,
-        )?
-        .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
+        .with_store(move |store| {
+            store
+                .set_episodes_watched_for(&show_id, &episode_ids, watched, reset_position, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))
+        })
+        .await?;
     Ok(json_no_store(
         StatusCode::OK,
         json!({ "linked_list": ll.to_json() }),
@@ -561,7 +619,8 @@ pub(super) async fn handle_show_poster(
             let (show, _) = store
                 .get_show_for(&show_id, &scope)?
                 .ok_or_else(|| NotflixError::NotFound("Show not found".to_string()))?;
-            let poster_path = find_show_poster(Path::new(&show.folder_path))
+            let db_dir = store.db_dir();
+            let poster_path = resolve_show_poster(Path::new(&show.folder_path), &db_dir, &show_id)
                 .ok_or_else(|| NotflixError::NotFound("Poster not found".to_string()))?;
             let data = read_file_or_not_found(&poster_path, "Poster not found")?;
             Ok((data, guess_image_mime(&poster_path)))

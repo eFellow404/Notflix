@@ -32,7 +32,8 @@ fn default_true() -> bool {
     true
 }
 
-fn validate_media_type(raw: &str) -> Result<&'static str> {
+/// Validate and normalize a show `media_type` (`"tv"` or `"movie"`).
+pub fn validate_media_type(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tv" => Ok("tv"),
         "movie" => Ok("movie"),
@@ -42,7 +43,8 @@ fn validate_media_type(raw: &str) -> Result<&'static str> {
     }
 }
 
-fn validate_visibility(raw: &str) -> Result<&'static str> {
+/// Validate and normalize a show `visibility` (`"shared"` or `"private"`).
+pub fn validate_visibility(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "shared" => Ok("shared"),
         "private" => Ok("private"),
@@ -121,7 +123,11 @@ struct ShowMeta<'a> {
     is_managed_upload: bool,
 }
 
-fn build_show_summary_from_list(mut show: ShowRecord, ll: &EpisodeLinkedList) -> ShowSummary {
+fn build_show_summary_from_list(
+    mut show: ShowRecord,
+    ll: &EpisodeLinkedList,
+    db_dir: &Path,
+) -> ShowSummary {
     show.populate_folder_exists();
 
     let episode_count = ll.len();
@@ -158,7 +164,8 @@ fn build_show_summary_from_list(mut show: ShowRecord, ll: &EpisodeLinkedList) ->
     let next_episode = ll
         .peek_next()
         .and_then(|n| ll.node_to_json(&n.id, current_idx.map(|i| i + 1)));
-    let has_poster = crate::media::find_show_poster(Path::new(&show.folder_path)).is_some();
+    let has_poster =
+        crate::media::resolve_show_poster(Path::new(&show.folder_path), db_dir, &show.id).is_some();
 
     ShowSummary {
         show,
@@ -175,7 +182,11 @@ fn build_show_summary_from_list(mut show: ShowRecord, ll: &EpisodeLinkedList) ->
     }
 }
 
-fn build_show_summary(show: ShowRecord, episodes: Option<ShowEpisodeRows>) -> ShowSummary {
+fn build_show_summary(
+    show: ShowRecord,
+    episodes: Option<ShowEpisodeRows>,
+    db_dir: &Path,
+) -> ShowSummary {
     let (nodes, next_map) = episodes.unwrap_or_else(|| (Vec::new(), HashMap::new()));
     let ll = EpisodeLinkedList::from_persisted(
         nodes,
@@ -183,7 +194,7 @@ fn build_show_summary(show: ShowRecord, episodes: Option<ShowEpisodeRows>) -> Sh
         show.head_episode_id.as_deref(),
         show.current_episode_id.as_deref(),
     );
-    build_show_summary_from_list(show, &ll)
+    build_show_summary_from_list(show, &ll, db_dir)
 }
 
 fn reconcile_rescanned_episodes(
@@ -303,7 +314,7 @@ impl NotflixStore {
                     NotflixError::Internal("Existing show could not be loaded".to_string())
                 })?;
                 let existing_ll = load_linked_list(&tx, &existing_show)?;
-                let (new_ll, _) = reconcile_rescanned_episodes(
+                let (new_ll, diff) = reconcile_rescanned_episodes(
                     &show_id,
                     &existing_ll,
                     analyzed,
@@ -313,6 +324,10 @@ impl NotflixStore {
 
                 let owner_matches = existing_show.owner_user_id.is_none()
                     || existing_show.owner_user_id.as_deref() == meta.owner_user_id;
+                let clear_intro_scan = diff.added > 0
+                    || (owner_matches
+                        && existing_show.media_type == "movie"
+                        && meta.media_type == "tv");
                 if owner_matches {
                     let updated_owner = existing_show
                         .owner_user_id
@@ -337,6 +352,12 @@ impl NotflixStore {
                         managed_flag,
                         &show_id,
                     ])?;
+                }
+                if clear_intro_scan {
+                    tx.execute(
+                        "UPDATE shows SET intro_scanned_at = NULL WHERE id = ?1",
+                        params![&show_id],
+                    )?;
                 }
 
                 let updated_show = fetch_show(&tx, &show_id)?.ok_or_else(|| {
@@ -441,11 +462,12 @@ impl NotflixStore {
             (shows, episodes_by_show)
         };
 
+        let db_dir = self.db_dir();
         Ok(shows
             .into_iter()
             .map(|show| {
                 let episodes = episodes_by_show.remove(&show.id);
-                build_show_summary(show, episodes)
+                build_show_summary(show, episodes, &db_dir)
             })
             .collect())
     }
@@ -487,7 +509,8 @@ impl NotflixStore {
         let Some((show, ll)) = self.get_show_for(show_id, scope)? else {
             return Ok(None);
         };
-        Ok(Some(build_show_summary_from_list(show, &ll)))
+        let db_dir = self.db_dir();
+        Ok(Some(build_show_summary_from_list(show, &ll, &db_dir)))
     }
 
     /// Remove a show (and its cascaded episodes) from the database.
@@ -552,17 +575,20 @@ impl NotflixStore {
             };
             scope.ensure_can_manage(&existing, "modify")?;
 
+            let clear_intro_scan = existing.media_type == "movie" && valid_media_type == Some("tv");
             conn.prepare_cached(
                 "UPDATE shows
                  SET name = COALESCE(?1, name),
                      visibility = COALESCE(?2, visibility),
-                     media_type = COALESCE(?3, media_type)
-                 WHERE id = ?4",
+                     media_type = COALESCE(?3, media_type),
+                     intro_scanned_at = CASE WHEN ?4 THEN NULL ELSE intro_scanned_at END
+                 WHERE id = ?5",
             )?
             .execute(params![
                 clean_name.as_deref(),
                 valid_visibility,
                 valid_media_type,
+                i64::from(clear_intro_scan),
                 show_id,
             ])?;
 
@@ -624,6 +650,12 @@ impl NotflixStore {
 
             let now = utc_now();
             persist_linked_list(&tx, show_id, &new_ll, Some(keep_manual), Some(&now))?;
+            if diff.added > 0 {
+                tx.execute(
+                    "UPDATE shows SET intro_scanned_at = NULL WHERE id = ?1",
+                    params![show_id],
+                )?;
+            }
 
             let mut updated_show = fetch_show(&tx, show_id)?.ok_or_else(|| {
                 NotflixError::Internal("Rescanned show could not be loaded".to_string())

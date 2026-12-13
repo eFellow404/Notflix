@@ -162,7 +162,7 @@ export function showAuthGate(errorMessage = "") {
   syncAuthGateForms();
 }
 
-export function hideAuthGate() {
+function hideAuthGate() {
   setError("authError", "");
   byId("authGate")?.classList.add("hidden");
   clearInputs(AUTH_SECRET_INPUTS);
@@ -302,7 +302,7 @@ function switchAccountTab(tab) {
   if (!isProfile) loadAdminData();
 }
 
-export async function openAccountModal(initialTab = "profile") {
+async function openAccountModal(initialTab = "profile") {
   if (!state.authEnabled || !state.currentUser) return;
   editingUserId = null;
   confirmDeleteUserId = null;

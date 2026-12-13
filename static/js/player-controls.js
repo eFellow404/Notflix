@@ -5,6 +5,7 @@ import {
   formatTime,
   hasValidIntro,
   hasValidOutro,
+  onById,
   showToast,
   storageSet,
 } from "./utils.js";
@@ -18,6 +19,7 @@ let controlHooks = {
   saveCurrentProgress: async () => {},
   goNextEpisode: () => {},
   goPrevEpisode: () => {},
+  startAutoplayCountdown: () => {},
   cancelAutoplayCountdown: () => {},
   isAnyModalOpen: () => false,
   closeOpenModal: () => false,
@@ -65,9 +67,7 @@ function getDom() {
       upNextCard: byId("upNextCard"),
       skipIntroOverlay: byId("skipIntroOverlay"),
       introEditorBar: byId("introEditorBar"),
-      detailsPanel: byId("detailsPanel"),
       shortcutsPanel: byId("shortcutsPanel"),
-      toggleDetailsBtn: byId("toggleDetailsBtn"),
       toggleShortcutsBtn: byId("toggleShortcutsBtn"),
     };
   }
@@ -89,6 +89,7 @@ function isStageFullscreen() {
 
 function toggleFullscreen() {
   const { stage } = getDom();
+  if (!stage) return;
   if (getFullscreenElement()) {
     exitFullscreenSafe();
   } else {
@@ -111,12 +112,13 @@ export function clearControlsTimers() {
 }
 
 export function pinControlsVisible() {
-  getDom().stage.classList.remove("controls-hidden");
+  getDom().stage?.classList.remove("controls-hidden");
   clearTimer("controlsHideTimer");
 }
 
 export function showControlsTemporarily({ fromMouseMove = false } = {}) {
   const { stage, video } = getDom();
+  if (!stage || !video) return;
   const now = Date.now();
   if (fromMouseMove && !stage.classList.contains("controls-hidden") && now - lastControlsShowAt < 150) {
     return;
@@ -135,6 +137,7 @@ export function showControlsTemporarily({ fromMouseMove = false } = {}) {
 
 function togglePlayPause() {
   const { video } = getDom();
+  if (!video) return;
   if (video.paused) {
     video.play().catch(() => {});
   } else {
@@ -145,6 +148,7 @@ function togglePlayPause() {
 
 function toggleMute() {
   const { video } = getDom();
+  if (!video) return;
   video.muted = !video.muted;
   updateTransportStateUI();
   showControlsTemporarily();
@@ -152,6 +156,7 @@ function toggleMute() {
 
 function seekRelative(deltaSec) {
   const { video } = getDom();
+  if (!video) return;
   const dur = getEffectiveDuration(video);
   const maxSec = dur > 0 ? dur : Infinity;
   controlHooks.seekToTime(Math.max(0, Math.min(maxSec, getEffectiveTime(video) + deltaSec)));
@@ -160,6 +165,7 @@ function seekRelative(deltaSec) {
 
 function cyclePlaybackSpeed() {
   const { video } = getDom();
+  if (!video) return;
   const cur = video.playbackRate || 1;
   const idx = PLAYBACK_SPEEDS.findIndex((s) => Math.abs(s - cur) < 0.01);
   const next = PLAYBACK_SPEEDS[(idx + 1) % PLAYBACK_SPEEDS.length];
@@ -171,6 +177,7 @@ function cyclePlaybackSpeed() {
 // Hot-path UI update (timeupdate / progress / scrubbing): ZERO .innerHTML writes
 export function updateTimeAndSeekUI() {
   const { video: v, ctrlTimeDisplay, seekProgress, seekThumb, seekBar, seekBuffered } = getDom();
+  if (!v) return;
   const dur = getEffectiveDuration(v);
   const cur =
     state.isSeeking && state.remuxMode && state.pendingRemuxSeekSec !== null
@@ -179,7 +186,7 @@ export function updateTimeAndSeekUI() {
   const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
 
   const timeText = `${formatTime(cur)} / ${formatTime(dur)}`;
-  if (timeText !== lastTimeText) {
+  if (ctrlTimeDisplay && timeText !== lastTimeText) {
     lastTimeText = timeText;
     ctrlTimeDisplay.textContent = timeText;
   }
@@ -187,12 +194,12 @@ export function updateTimeAndSeekUI() {
   if (pct !== lastPct) {
     lastPct = pct;
     const pctStr = `${pct}%`;
-    seekProgress.style.width = pctStr;
-    seekThumb.style.left = pctStr;
+    if (seekProgress) seekProgress.style.width = pctStr;
+    if (seekThumb) seekThumb.style.left = pctStr;
   }
 
   const roundedPct = Math.round(pct);
-  if (roundedPct !== lastAriaVal) {
+  if (seekBar && roundedPct !== lastAriaVal) {
     lastAriaVal = roundedPct;
     seekBar.setAttribute("aria-valuenow", String(roundedPct));
   }
@@ -203,7 +210,7 @@ export function updateTimeAndSeekUI() {
       (state.remuxMode ? state.remuxOffsetSec : 0) + v.buffered.end(v.buffered.length - 1);
     bufWidth = `${Math.max(0, Math.min(100, (bufEnd / dur) * 100))}%`;
   }
-  if (bufWidth !== lastBufferedWidth) {
+  if (seekBuffered && bufWidth !== lastBufferedWidth) {
     lastBufferedWidth = bufWidth;
     seekBuffered.style.width = bufWidth;
   }
@@ -220,38 +227,41 @@ export function updateTransportStateUI() {
     ctrlAutoplayBtn,
     ctrlFullscreenBtn,
   } = getDom();
+  if (!v) return;
 
   const playKey = v.paused ? "play" : "pause";
-  if (playKey !== lastPlayIconKey) {
+  if (ctrlPlayBtn && playKey !== lastPlayIconKey) {
     lastPlayIconKey = playKey;
     ctrlPlayBtn.innerHTML = ICONS[playKey];
   }
 
   const effectiveVol = v.muted ? 0 : v.volume;
-  if (effectiveVol !== lastVol) {
+  if (ctrlVolumeSlider && effectiveVol !== lastVol) {
     lastVol = effectiveVol;
     ctrlVolumeSlider.value = String(effectiveVol);
   }
 
   const muteKey = effectiveVol === 0 ? "volMute" : effectiveVol < 0.5 ? "volLow" : "volHigh";
-  if (muteKey !== lastMuteIconKey) {
+  if (ctrlMuteBtn && muteKey !== lastMuteIconKey) {
     lastMuteIconKey = muteKey;
     ctrlMuteBtn.innerHTML = ICONS[muteKey];
   }
 
   const speedText = `${v.playbackRate || 1}×`;
-  if (speedText !== lastSpeedText) {
+  if (ctrlSpeedBtn && speedText !== lastSpeedText) {
     lastSpeedText = speedText;
     ctrlSpeedBtn.textContent = speedText;
   }
 
-  if (state.autoplayNext !== lastAutoplay) {
+  if (ctrlAutoplayBtn && state.autoplayNext !== lastAutoplay) {
     lastAutoplay = state.autoplayNext;
     ctrlAutoplayBtn.classList.toggle("is-on", state.autoplayNext);
+    ctrlAutoplayBtn.setAttribute("aria-pressed", String(state.autoplayNext));
+    ctrlAutoplayBtn.textContent = state.autoplayNext ? "Autoplay: On" : "Autoplay: Off";
   }
 
   const fsKey = isStageFullscreen() ? "fsExit" : "fsEnter";
-  if (fsKey !== lastFsIconKey) {
+  if (ctrlFullscreenBtn && fsKey !== lastFsIconKey) {
     lastFsIconKey = fsKey;
     ctrlFullscreenBtn.innerHTML = ICONS[fsKey];
   }
@@ -264,6 +274,7 @@ export function updatePlayerControlsUI() {
 
 function seekFromRatio(ratio, { commit = true } = {}) {
   const { video } = getDom();
+  if (!video) return;
   const dur = getEffectiveDuration(video);
   if (!Number.isFinite(dur) || dur <= 0) return;
   const clampedRatio = Math.max(0, Math.min(1, ratio));
@@ -301,7 +312,7 @@ function clampHoverLeft(barWidth, ratio) {
 function hideSeekHover() {
   if (tipVisible) {
     tipVisible = false;
-    getDom().seekHoverTip.classList.add("hidden");
+    getDom().seekHoverTip?.classList.add("hidden");
   }
   hideHoverPreview();
 }
@@ -316,33 +327,26 @@ function bindCinemaControls() {
     ctrlVolumeSlider,
     playerControls,
     upNextCard,
-    detailsPanel,
     shortcutsPanel,
-    toggleDetailsBtn,
     toggleShortcutsBtn,
   } = getDom();
 
-  byId("nextEpBtn").addEventListener("click", () => controlHooks.goNextEpisode());
-  byId("quickNextBtn").addEventListener("click", (ev) => {
+  onById("nextEpBtn", "click", () => controlHooks.goNextEpisode());
+  onById("quickNextBtn", "click", (ev) => {
     ev.stopPropagation();
     controlHooks.goNextEpisode();
   });
-  byId("upNextPlayBtn").addEventListener("click", () => controlHooks.goNextEpisode());
-  byId("prevEpBtn").addEventListener("click", () => controlHooks.goPrevEpisode());
+  onById("upNextPlayBtn", "click", () => controlHooks.goNextEpisode());
+  onById("prevEpBtn", "click", () => controlHooks.goPrevEpisode());
 
-  byId("upNextDismissBtn").addEventListener("click", () => {
+  onById("upNextDismissBtn", "click", () => {
     controlHooks.cancelAutoplayCountdown();
     if (state.currentEpisode) state.upNextDismissedFor = state.currentEpisode.id;
-    upNextCard.classList.add("hidden");
+    upNextCard?.classList.add("hidden");
     updateSkipIntroVisibility();
   });
 
-  byId("restartEpBtn").addEventListener("click", () => {
-    controlHooks.seekToTime(0, { autoPlay: true });
-    controlHooks.saveCurrentProgress({ immediate: true });
-  });
-
-  byId("btnFixAudioRemux")?.addEventListener("click", async () => {
+  onById("btnFixAudioRemux", "click", async () => {
     const ep = state.currentEpisode;
     if (!ep) return;
     const pos = getEffectiveTime(video) || ep.position_sec || 0;
@@ -351,7 +355,7 @@ function bindCinemaControls() {
     if (ok) showToast("Reloading episode via ffmpeg remux…");
   });
 
-  video.addEventListener("click", () => {
+  video?.addEventListener("click", () => {
     if (state.clickToggleTimer) {
       clearTimer("clickToggleTimer");
       return;
@@ -362,19 +366,17 @@ function bindCinemaControls() {
     }, 180);
   });
 
-  video.addEventListener("dblclick", () => {
+  video?.addEventListener("dblclick", () => {
     clearTimer("clickToggleTimer");
     toggleFullscreen();
   });
 
-  stage.addEventListener("mousemove", () => showControlsTemporarily({ fromMouseMove: true }));
-  stage.addEventListener("mouseenter", () => showControlsTemporarily());
-  playerControls.addEventListener("click", (ev) => ev.stopPropagation());
+  stage?.addEventListener("mousemove", () => showControlsTemporarily({ fromMouseMove: true }));
+  stage?.addEventListener("mouseenter", () => showControlsTemporarily());
+  playerControls?.addEventListener("click", (ev) => ev.stopPropagation());
 
   const bindCtrlBtn = (id, fn) => {
-    const btn = byId(id);
-    if (!btn) return;
-    btn.addEventListener("click", () => {
+    const btn = onById(id, "click", () => {
       btn.blur();
       fn();
     });
@@ -398,11 +400,25 @@ function bindCinemaControls() {
     storageSet("notflix_autoplay", state.autoplayNext ? "1" : "0");
     updateTransportStateUI();
     showToast(`Autoplay next episode: ${state.autoplayNext ? "On" : "Off"}`);
+    if (!state.autoplayNext) {
+      controlHooks.cancelAutoplayCountdown();
+      upNextCard?.classList.add("hidden");
+      updateSkipIntroVisibility();
+    } else if (
+      video?.ended &&
+      state.activeShow?.media_type !== "movie" &&
+      state.currentEpisode?.next_id &&
+      state.upNextDismissedFor !== state.currentEpisode.id
+    ) {
+      upNextCard?.classList.remove("hidden");
+      controlHooks.startAutoplayCountdown();
+    }
   });
   bindCtrlBtn("ctrlNextEpBtn", () => controlHooks.goNextEpisode());
   bindCtrlBtn("ctrlFullscreenBtn", toggleFullscreen);
 
-  ctrlVolumeSlider.addEventListener("input", () => {
+  ctrlVolumeSlider?.addEventListener("input", () => {
+    if (!video) return;
     const vol = Number(ctrlVolumeSlider.value);
     video.volume = vol;
     video.muted = vol === 0;
@@ -421,7 +437,7 @@ function bindCinemaControls() {
     cachedSeekRect = null;
   });
 
-  if (typeof ResizeObserver === "function") {
+  if (seekHoverTip && typeof ResizeObserver === "function") {
     new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect?.width ?? 0;
@@ -439,11 +455,11 @@ function bindCinemaControls() {
   }
 
   // Interactive seek bar with cached geometry (0 forced reflows per move)
-  seekBar.addEventListener("pointerenter", () => {
+  seekBar?.addEventListener("pointerenter", () => {
     cachedSeekRect = seekBar.getBoundingClientRect();
   });
 
-  seekBar.addEventListener("pointerdown", (ev) => {
+  seekBar?.addEventListener("pointerdown", (ev) => {
     state.isSeeking = true;
     seekBar.classList.add("dragging");
     seekBar.setPointerCapture?.(ev.pointerId);
@@ -453,7 +469,7 @@ function bindCinemaControls() {
     }
   });
 
-  seekBar.addEventListener("pointermove", (ev) => {
+  seekBar?.addEventListener("pointermove", (ev) => {
     const dur = getEffectiveDuration(video);
     const rect = getSeekRect();
     const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
@@ -469,19 +485,21 @@ function bindCinemaControls() {
         : inHoverOutro
         ? `${formatTime(hoverSec)} · Credits`
         : formatTime(hoverSec);
-      if (label !== lastHoverLabel) {
+      if (seekHoverTime && label !== lastHoverLabel) {
         lastHoverLabel = label;
         seekHoverTime.textContent = label;
       }
       updateHoverPreview(hoverSec, dur);
-      if (!tipVisible) {
-        tipVisible = true;
-        seekHoverTip.classList.remove("hidden");
-      }
-      const leftPx = clampHoverLeft(rect.width, ratio);
-      if (leftPx !== lastHoverLeft) {
-        lastHoverLeft = leftPx;
-        seekHoverTip.style.left = `${leftPx}px`;
+      if (seekHoverTip) {
+        if (!tipVisible) {
+          tipVisible = true;
+          seekHoverTip.classList.remove("hidden");
+        }
+        const leftPx = clampHoverLeft(rect.width, ratio);
+        if (leftPx !== lastHoverLeft) {
+          lastHoverLeft = leftPx;
+          seekHoverTip.style.left = `${leftPx}px`;
+        }
       }
     }
     if (state.isSeeking) {
@@ -493,8 +511,8 @@ function bindCinemaControls() {
     if (!state.isSeeking) return;
     state.isSeeking = false;
     cachedSeekRect = null;
-    seekBar.classList.remove("dragging");
-    if (seekBar.hasPointerCapture?.(ev.pointerId)) {
+    seekBar?.classList.remove("dragging");
+    if (seekBar?.hasPointerCapture?.(ev.pointerId)) {
       seekBar.releasePointerCapture?.(ev.pointerId);
     }
     if (commit) {
@@ -512,24 +530,21 @@ function bindCinemaControls() {
     showControlsTemporarily();
   };
 
-  seekBar.addEventListener("pointerup", (ev) => finishSeek(ev, { commit: true }));
-  seekBar.addEventListener("pointercancel", (ev) => finishSeek(ev, { commit: false }));
+  seekBar?.addEventListener("pointerup", (ev) => finishSeek(ev, { commit: true }));
+  seekBar?.addEventListener("pointercancel", (ev) => finishSeek(ev, { commit: false }));
 
-  seekBar.addEventListener("pointerleave", () => {
+  seekBar?.addEventListener("pointerleave", () => {
     if (!state.isSeeking) {
       cachedSeekRect = null;
       hideSeekHover();
     }
   });
 
-  // Utility strip disclosure panels
-  for (const [btn, panel] of [
-    [toggleDetailsBtn, detailsPanel],
-    [toggleShortcutsBtn, shortcutsPanel],
-  ]) {
-    btn.addEventListener("click", () => {
-      const open = panel.classList.toggle("hidden") === false;
-      btn.setAttribute("aria-expanded", String(open));
+  // Shortcuts disclosure toggle
+  if (toggleShortcutsBtn && shortcutsPanel) {
+    toggleShortcutsBtn.addEventListener("click", () => {
+      const open = shortcutsPanel.classList.toggle("hidden") === false;
+      toggleShortcutsBtn.setAttribute("aria-expanded", String(open));
     });
   }
 }
@@ -540,7 +555,7 @@ function bindKeyboardShortcuts() {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (controlHooks.closeOpenModal()) return;
-      if (!introEditorBar.classList.contains("hidden")) {
+      if (introEditorBar && !introEditorBar.classList.contains("hidden")) {
         introEditorBar.classList.add("hidden");
         return;
       }
@@ -552,7 +567,7 @@ function bindKeyboardShortcuts() {
     if (tag === "BUTTON" && ev.code !== "Space") return;
 
     if (ev.code === "Space") {
-      if (tag === "BUTTON" && !stage.contains(ev.target)) return;
+      if (tag === "BUTTON" && stage && !stage.contains(ev.target)) return;
       ev.preventDefault();
       togglePlayPause();
       return;
@@ -573,18 +588,26 @@ function bindKeyboardShortcuts() {
         seekRelative(-10);
         break;
       case "ArrowUp":
-        ev.preventDefault();
-        video.muted = false;
-        video.volume = Math.min(1, Math.round((video.volume + 0.1) * 100) / 100);
-        showControlsTemporarily();
+        if (video) {
+          ev.preventDefault();
+          video.muted = false;
+          video.volume = Math.min(1, Math.round((video.volume + 0.1) * 100) / 100);
+          showControlsTemporarily();
+        }
         break;
       case "ArrowDown":
-        ev.preventDefault();
-        video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
-        showControlsTemporarily();
+        if (video) {
+          ev.preventDefault();
+          video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
+          showControlsTemporarily();
+        }
         break;
       case "s":
-        if (state.activeShow?.media_type !== "movie" && !skipIntroOverlay.classList.contains("hidden")) {
+        if (
+          state.activeShow?.media_type !== "movie" &&
+          skipIntroOverlay &&
+          !skipIntroOverlay.classList.contains("hidden")
+        ) {
           ev.preventDefault();
           skipIntro();
         }
@@ -609,11 +632,6 @@ function bindKeyboardShortcuts() {
           ev.preventDefault();
           controlHooks.goPrevEpisode();
         }
-        break;
-      case "r":
-        ev.preventDefault();
-        controlHooks.seekToTime(0);
-        controlHooks.saveCurrentProgress({ immediate: true });
         break;
       case "f":
         ev.preventDefault();

@@ -20,7 +20,6 @@ export const state = {
   episodeGroups: [],
   activeGroupKey: null,
   episodeQuery: "",
-  unwatchedOnly: false,
   reorderMode: false,
 
   // Playback & controls state

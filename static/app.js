@@ -1,4 +1,4 @@
-import { api, byId, storageGet } from "./js/utils.js";
+import { api, byId, onById, storageGet } from "./js/utils.js";
 import { state } from "./js/state.js";
 import { initIntro } from "./js/intro.js";
 import { initSidebar, renderSeasonSidebar } from "./js/sidebar.js";
@@ -23,6 +23,7 @@ import {
   isAnyModalOpen,
   loadLibrary,
   openAddModal,
+  resetLibraryFilters,
 } from "./js/library.js";
 
 function handleLoggedOut() {
@@ -58,6 +59,7 @@ function wireModules() {
 
   initPlayer({
     onBackToLibrary: loadLibrary,
+    onResetLibraryFilters: resetLibraryFilters,
     isAnyModalOpen,
     closeOpenModal,
   });
@@ -76,17 +78,28 @@ function wireModules() {
 
   const handleAddTrigger = () => (state.authEnabled ? openUploadModal() : openAddModal());
   for (const id of ["brandBtn", "navLibraryBtn", "watchShowLink"]) {
-    byId(id).addEventListener("click", backToLibrary);
+    onById(id, "click", () => backToLibrary());
   }
   for (const id of ["openAddModalBtn", "emptyAddBtn"]) {
-    byId(id).addEventListener("click", handleAddTrigger);
+    onById(id, "click", handleAddTrigger);
   }
+
+  window.addEventListener("popstate", (ev) => {
+    if (ev.state?.view === "watch" && ev.state.showId) {
+      if (state.view !== "watch" || state.activeShow?.id !== ev.state.showId) {
+        openShow(ev.state.showId, { autoPlay: false, fromPopState: true });
+      }
+    } else if (state.view === "watch") {
+      backToLibrary({ fromPopState: true });
+    }
+  });
 }
 
 function restorePreferences() {
   const savedVol = storageGet("notflix_volume");
-  if (savedVol !== null && Number.isFinite(Number(savedVol))) {
-    byId("videoPlayer").volume = Math.max(0, Math.min(1, Number(savedVol)));
+  const video = byId("videoPlayer");
+  if (video && savedVol !== null && Number.isFinite(Number(savedVol))) {
+    video.volume = Math.max(0, Math.min(1, Number(savedVol)));
   }
   const savedAuto = storageGet("notflix_autoplay");
   if (savedAuto !== null) {

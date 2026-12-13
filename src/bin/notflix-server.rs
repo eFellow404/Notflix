@@ -4,18 +4,14 @@ use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 
-use notflix::ffmpeg_bin::{
-    auto_ffmpeg_enabled, default_ffmpeg_dir, resolve_ffmpeg_in, resolve_ffprobe_in, FfmpegManager,
-    DEFAULT_DOWNLOAD_TIMEOUT_SEC,
-};
+use notflix::ffmpeg_bin::init_ffmpeg_manager;
 use notflix::server::{build_router, cleanup_stale_uploads, AppState, ServerConfig};
 use notflix::storage::{default_server_db_path, NotflixStore, UserRecord, UserRole};
-use notflix::util::{canonicalize_clean, env_var_trimmed, resolve_path};
+use notflix::util::{canonicalize_clean, env_var_trimmed, init_tracing, resolve_path};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -122,18 +118,6 @@ enum PasscodeCommand {
     Set { passcode: String },
     /// Disable self-registration
     Disable,
-}
-
-fn init_tracing(quiet: bool) {
-    if quiet {
-        return;
-    }
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_target(false)
-        .with_env_filter(filter)
-        .try_init();
 }
 
 fn gib_to_bytes_u64(gb: f64, flag_name: &str) -> Result<u64, String> {
@@ -283,22 +267,6 @@ fn handle_subcommand(store: &NotflixStore, command: Command) -> Result<(), Strin
         },
     }
     Ok(())
-}
-
-fn init_ffmpeg_manager(no_ffmpeg_download: bool) -> Arc<FfmpegManager> {
-    if !auto_ffmpeg_enabled(no_ffmpeg_download) {
-        return Arc::new(FfmpegManager::new_disabled());
-    }
-    let manager = Arc::new(FfmpegManager::new());
-    let dir = default_ffmpeg_dir();
-    if resolve_ffmpeg_in(&dir).is_none() || resolve_ffprobe_in(&dir).is_none() {
-        manager.mark_downloading("Downloading ffmpeg/ffprobe...");
-        let bg_ffmpeg = Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || {
-            let _ = bg_ffmpeg.ensure_binaries(None, None, DEFAULT_DOWNLOAD_TIMEOUT_SEC);
-        });
-    }
-    manager
 }
 
 async fn shutdown_signal() {

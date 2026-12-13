@@ -2,12 +2,11 @@ import {
   api,
   byId,
   encodePath,
-  formatTime,
   hasValidOutro,
   setHidden,
   showToast,
 } from "./utils.js";
-import { describeEpisodePosition, findGroupKeyForEpisode } from "./seasons.js";
+import { findGroupKeyForEpisode } from "./seasons.js";
 import {
   getEffectiveDuration,
   getEffectiveTime,
@@ -52,11 +51,13 @@ export { updatePlayerControlsUI };
 
 let callbacks = {
   onBackToLibrary: async () => {},
+  onResetLibraryFilters: () => {},
   isAnyModalOpen: () => false,
   closeOpenModal: () => false,
 };
 
 let dom = null;
+let returningToLibrary = false;
 
 function getDom() {
   if (!dom) {
@@ -68,8 +69,6 @@ function getDom() {
       upNextLabel: byId("upNextLabel"),
       upNextTitle: byId("upNextTitle"),
       quickNextTitle: byId("quickNextTitle"),
-      watchPositionLabel: byId("watchPositionLabel"),
-      metaAdjacent: byId("metaAdjacent"),
       prevEpBtn: byId("prevEpBtn"),
       nextEpBtn: byId("nextEpBtn"),
       watchShowLink: byId("watchShowLink"),
@@ -77,15 +76,10 @@ function getDom() {
       watchEpTitle: byId("watchEpTitle"),
       stageShowTitle: byId("stageShowTitle"),
       stageEpTitle: byId("stageEpTitle"),
-      metaRelativePath: byId("metaRelativePath"),
-      metaSortReason: byId("metaSortReason"),
-      saveStatusPill: byId("saveStatusPill"),
       episodeList: byId("episodeList"),
-      toggleDetailsBtn: byId("toggleDetailsBtn"),
       toggleShortcutsBtn: byId("toggleShortcutsBtn"),
       playerSpinner: byId("playerSpinner"),
       playerErrorBanner: byId("playerErrorBanner"),
-      playerErrorPath: byId("playerErrorPath"),
       playerErrorMsg: byId("playerErrorMsg"),
     };
   }
@@ -96,6 +90,7 @@ const isMovieMode = () => state.activeShow?.media_type === "movie";
 
 export function seekToTime(targetSec, { autoPlay = null } = {}) {
   const { video } = getDom();
+  if (!video) return;
   const dur = getEffectiveDuration(video);
   const clamped = dur > 0 ? Math.max(0, Math.min(dur - 0.25, targetSec)) : Math.max(0, targetSec);
   if (state.remuxMode && state.currentEpisode) {
@@ -112,7 +107,7 @@ export function seekToTime(targetSec, { autoPlay = null } = {}) {
 function setView(viewName) {
   state.view = viewName;
   const isLibrary = viewName === "library";
-  getDom().libraryView.classList.toggle("hidden", !isLibrary);
+  getDom().libraryView?.classList.toggle("hidden", !isLibrary);
   setHidden(["watchView", "navLibraryBtn"], isLibrary);
 }
 
@@ -123,7 +118,8 @@ function cancelAutoplayCountdown() {
     state.autoplayTimer = null;
   }
   state.autoplayCountdown = 0;
-  getDom().upNextLabel.textContent = "UP NEXT";
+  const { upNextLabel } = getDom();
+  if (upNextLabel) upNextLabel.textContent = "UP NEXT";
 }
 
 function startAutoplayCountdown() {
@@ -131,13 +127,17 @@ function startAutoplayCountdown() {
   if (!state.autoplayNext || !state.currentEpisode?.next_id) return;
   const { upNextLabel } = getDom();
   state.autoplayCountdown = 5;
-  upNextLabel.textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
+  if (upNextLabel) upNextLabel.textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
   state.autoplayTimer = setInterval(() => {
+    if (!state.autoplayNext || !state.currentEpisode?.next_id) {
+      cancelAutoplayCountdown();
+      return;
+    }
     state.autoplayCountdown -= 1;
     if (state.autoplayCountdown <= 0) {
       cancelAutoplayCountdown();
       goNextEpisode();
-    } else {
+    } else if (upNextLabel) {
       upNextLabel.textContent = `UP NEXT IN ${state.autoplayCountdown}s`;
     }
   }, 1000);
@@ -146,38 +146,28 @@ function startAutoplayCountdown() {
 export function refreshCurrentLinksUI() {
   const ep = state.currentEpisode;
   if (!ep || !state.linkedList) return;
-  const {
-    watchPositionLabel,
-    metaAdjacent,
-    prevEpBtn,
-    nextEpBtn,
-    quickNextTitle,
-    upNextTitle,
-  } = getDom();
+  const { prevEpBtn, nextEpBtn, quickNextTitle, upNextTitle } = getDom();
 
   if (isMovieMode()) {
     setHidden(["quickNextBtn", "ctrlNextEpBtn"], true);
-    watchPositionLabel.textContent = "";
-    metaAdjacent.textContent = "Standalone Movie";
     return;
   }
-  watchPositionLabel.textContent = describeEpisodePosition(
-    ep,
-    state.linkedList,
-    state.episodeGroups
-  );
+
   const prevNode = getEpisodeById(ep.prev_id);
   const nextNode = getEpisodeById(ep.next_id);
-  metaAdjacent.textContent = `${prevNode ? prevNode.display_code : "Start"} ← ${ep.display_code} → ${nextNode ? nextNode.display_code : "End"}`;
 
-  prevEpBtn.disabled = !prevNode;
-  prevEpBtn.textContent = prevNode ? `← ${prevNode.display_code}` : "← Prev";
-  nextEpBtn.disabled = !nextNode;
-  nextEpBtn.textContent = nextNode ? `Next: ${nextNode.display_code} →` : "End of Show";
+  if (prevEpBtn) {
+    prevEpBtn.disabled = !prevNode;
+    prevEpBtn.textContent = prevNode ? `← ${prevNode.display_code}` : "← Prev";
+  }
+  if (nextEpBtn) {
+    nextEpBtn.disabled = !nextNode;
+    nextEpBtn.textContent = nextNode ? `Next: ${nextNode.display_code} →` : "End of Show";
+  }
 
   if (nextNode) {
-    quickNextTitle.textContent = nextNode.display_code;
-    upNextTitle.textContent = `${nextNode.display_code} · ${nextNode.title}`;
+    if (quickNextTitle) quickNextTitle.textContent = nextNode.display_code;
+    if (upNextTitle) upNextTitle.textContent = `${nextNode.display_code} · ${nextNode.title}`;
   }
   setHidden(["quickNextBtn", "ctrlNextEpBtn"], !nextNode);
 }
@@ -225,32 +215,25 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
     watchEpTitle,
     stageShowTitle,
     stageEpTitle,
-    metaRelativePath,
-    metaSortReason,
-    saveStatusPill,
   } = getDom();
 
-  watchShowLink.textContent = state.activeShow.name;
-  watchEpCode.textContent = isMovie ? "" : canonical.display_code;
-  watchEpTitle.textContent = isMovie ? state.activeShow.name : canonical.title;
-  stageShowTitle.textContent = isMovie ? "Movie" : state.activeShow.name;
-  stageEpTitle.textContent = isMovie
-    ? state.activeShow.name
-    : `${canonical.display_code} · ${canonical.title}`;
-
-  metaRelativePath.textContent = canonical.relative_path;
-  metaRelativePath.title = canonical.file_path;
-  metaSortReason.textContent = isMovie
-    ? "Standalone Movie"
-    : `${canonical.sort_reason} (${Math.round(canonical.confidence * 100)}%)`;
+  if (watchShowLink) watchShowLink.textContent = `← ${state.activeShow.name}`;
+  if (watchEpCode) watchEpCode.textContent = isMovie ? "" : canonical.display_code;
+  if (watchEpTitle) watchEpTitle.textContent = isMovie ? state.activeShow.name : canonical.title;
+  if (stageShowTitle) stageShowTitle.textContent = isMovie ? "Movie" : state.activeShow.name;
+  if (stageEpTitle) {
+    stageEpTitle.textContent = isMovie
+      ? state.activeShow.name
+      : `${canonical.display_code} · ${canonical.title}`;
+  }
 
   refreshCurrentLinksUI();
-  saveStatusPill.textContent =
-    startAt > 1 ? `Resuming ${formatTime(startAt)}` : "Starting at 0:00";
 
-  video.pause();
-  video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
-  video.load();
+  if (video) {
+    video.pause();
+    video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
+    video.load();
+  }
 
   loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
   resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
@@ -271,14 +254,20 @@ export async function openShow(showId, opts = {}) {
     setLinkedList(data.linked_list);
 
     const isMovie = isMovieMode();
-    const { watchView, toggleDetailsBtn, toggleShortcutsBtn } = getDom();
-    watchView.classList.toggle("movie-mode", isMovie);
+    const { watchView, toggleShortcutsBtn } = getDom();
+    watchView?.classList.toggle("movie-mode", isMovie);
     resetSidebarFilters();
-    setHidden(["detailsPanel", "shortcutsPanel"], true);
-    for (const btn of [toggleDetailsBtn, toggleShortcutsBtn]) {
-      btn.setAttribute("aria-expanded", "false");
-    }
+    setHidden(["shortcutsPanel"], true);
+    toggleShortcutsBtn?.setAttribute("aria-expanded", "false");
     setView("watch");
+
+    if (!opts.fromPopState && window.history?.pushState) {
+      if (window.history.state?.view === "watch") {
+        window.history.replaceState({ view: "watch", showId }, "");
+      } else {
+        window.history.pushState({ view: "watch", showId }, "");
+      }
+    }
 
     if (data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
       showToast(`Folder updated: +${data.diff.added} / -${data.diff.removed} files`, "success");
@@ -312,13 +301,10 @@ export async function openShow(showId, opts = {}) {
 
 /* ==================== PROGRESS SAVING & NAVIGATION ==================== */
 
-export async function saveCurrentProgress({ immediate = false, watched = null, useBeacon = false } = {}) {
+function snapshotProgressPayload(watched = null) {
   const ep = state.currentEpisode;
-  if (!ep) return;
-  const now = Date.now();
-  if (!immediate && now - state.lastSavedAt < 4500) return;
-
-  const { video, saveStatusPill, episodeList } = getDom();
+  if (!ep) return null;
+  const { video } = getDom();
   const pos = getEffectiveTime(video);
   const dur = getEffectiveDuration(video);
   const payload = {
@@ -326,22 +312,56 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
     duration_sec: dur > 0 ? dur : null,
   };
   if (watched !== null) payload.watched = watched;
+  return {
+    epId: ep.id,
+    endpoint: `/api/episodes/${encodePath(ep.id)}/progress`,
+    payload,
+  };
+}
+
+function fireBackgroundProgressSave(snapshot) {
+  if (!snapshot) return null;
+  state.lastSavedAt = Date.now();
+  const body = JSON.stringify(snapshot.payload);
+  if (navigator.sendBeacon) {
+    const sent = navigator.sendBeacon(
+      snapshot.endpoint,
+      new Blob([body], { type: "application/json" })
+    );
+    if (sent) return null;
+  }
+  return api(snapshot.endpoint, {
+    method: "PATCH",
+    body,
+    keepalive: true,
+  }).catch(() => {});
+}
+
+export async function saveCurrentProgress({ immediate = false, watched = null, useBeacon = false } = {}) {
+  const snapshot = snapshotProgressPayload(watched);
+  if (!snapshot) return;
+  const now = Date.now();
+  if (!immediate && now - state.lastSavedAt < 4500) return;
 
   state.lastSavedAt = now;
-  const endpoint = `/api/episodes/${encodePath(ep.id)}/progress`;
 
   if (useBeacon && navigator.sendBeacon) {
-    navigator.sendBeacon(endpoint, new Blob([JSON.stringify(payload)], { type: "application/json" }));
+    navigator.sendBeacon(
+      snapshot.endpoint,
+      new Blob([JSON.stringify(snapshot.payload)], { type: "application/json" })
+    );
     return;
   }
 
   try {
-    const res = await api(endpoint, { method: "PATCH", body: JSON.stringify(payload) });
+    const res = await api(snapshot.endpoint, {
+      method: "PATCH",
+      body: JSON.stringify(snapshot.payload),
+    });
     const updated = res.episode;
     updateEpisodeInState(updated);
-    saveStatusPill.textContent = `Saved ${formatTime(updated.position_sec)}`;
 
-    const bar = episodeList.querySelector(
+    const bar = getDom().episodeList?.querySelector(
       `[data-ep-progress="${CSS.escape(String(updated.id))}"]`
     );
     if (bar) {
@@ -404,17 +424,41 @@ export function stopPlaybackForLogout() {
   teardownWatchView({ clearSrc: true });
 }
 
-export async function backToLibrary() {
-  if (state.view === "library") return;
-  await saveCurrentProgress({ immediate: true });
-  teardownWatchView();
-  await callbacks.onBackToLibrary();
+export function backToLibrary({ fromPopState = false } = {}) {
+  if (returningToLibrary) return;
+
+  if (state.view === "library") {
+    callbacks.onResetLibraryFilters?.();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    void callbacks.onBackToLibrary();
+    return;
+  }
+
+  returningToLibrary = true;
+  try {
+    const snapshot = snapshotProgressPayload();
+    state.currentEpisode = null;
+    state.activeShow = null;
+    teardownWatchView({ clearSrc: true });
+    if (!fromPopState && window.history?.pushState && window.history.state?.view === "watch") {
+      window.history.pushState({ view: "library" }, "");
+    }
+    const pendingSave = fireBackgroundProgressSave(snapshot);
+    if (pendingSave) {
+      pendingSave.finally(() => callbacks.onBackToLibrary());
+    } else {
+      void callbacks.onBackToLibrary();
+    }
+  } finally {
+    returningToLibrary = false;
+  }
 }
 
 /* ==================== VIDEO EVENT BINDINGS ==================== */
 
 function onLoadedMetadata() {
   const { video } = getDom();
+  if (!video) return;
   if (!state.remuxMode && state.pendingSeekSec > 0) {
     const maxSeek = Math.max(0, (video.duration || state.pendingSeekSec) - 0.5);
     video.currentTime = Math.min(state.pendingSeekSec, maxSeek);
@@ -448,6 +492,7 @@ function onLoadedMetadata() {
 }
 
 function onTimeUpdate() {
+  if (state.view !== "watch" || !state.currentEpisode) return;
   const { video, upNextCard } = getDom();
   saveCurrentProgress({ immediate: false });
   updateTimeAndSeekUI();
@@ -457,7 +502,7 @@ function onTimeUpdate() {
   const dur = getEffectiveDuration(video);
   const cur = getEffectiveTime(video);
   const ep = state.currentEpisode;
-  if (ep?.next_id && Number.isFinite(dur) && dur > 0) {
+  if (ep?.next_id && Number.isFinite(dur) && dur > 0 && upNextCard) {
     const hasOutro = hasValidOutro(ep, dur);
     const shouldShow = hasOutro ? cur >= ep.outro_start_sec : dur > 45 && dur - cur <= 15;
     const shouldHide = hasOutro ? cur < ep.outro_start_sec - 1 : dur - cur > 16;
@@ -474,37 +519,43 @@ function onTimeUpdate() {
 }
 
 function onPause() {
+  if (state.view !== "watch" || !state.currentEpisode) return;
   saveCurrentProgress({ immediate: true });
   updateTransportStateUI();
   pinControlsVisible();
 }
 
 async function onEnded() {
+  if (state.view !== "watch" || !state.currentEpisode) return;
   await saveCurrentProgress({ immediate: true, watched: true });
   updatePlayerControlsUI();
   hideSkipIntro();
   pinControlsVisible();
   if (!isMovieMode()) {
     renderSeasonSidebar();
-    if (state.currentEpisode?.next_id) {
-      getDom().upNextCard.classList.remove("hidden");
-      startAutoplayCountdown();
+    const ep = state.currentEpisode;
+    if (ep?.next_id && state.upNextDismissedFor !== ep.id) {
+      if (state.autoplayNext) {
+        getDom().upNextCard?.classList.remove("hidden");
+        startAutoplayCountdown();
+      } else {
+        cancelAutoplayCountdown();
+      }
     }
   }
 }
 
 function onVideoError() {
-  const { playerSpinner, playerErrorBanner, playerErrorPath, playerErrorMsg } = getDom();
-  playerSpinner.classList.add("hidden");
+  const { playerSpinner, playerErrorBanner, playerErrorMsg } = getDom();
+  playerSpinner?.classList.add("hidden");
   const ep = state.currentEpisode;
-  if (!ep) return;
+  if (!ep || !playerErrorBanner || !playerErrorMsg) return;
   playerErrorBanner.classList.remove("hidden");
-  playerErrorPath.textContent = ep.file_path;
   playerErrorMsg.textContent =
-    "Your browser could not natively decode this DVD rip's codec (common with raw .vob, .avi, or AC3 audio). " +
+    "Your browser could not natively decode this video's codec (common with raw .vob, .avi, or AC3 audio). " +
     (state.ffmpegAvailable
-      ? "Remuxing to H.264/AAC .mp4 will make it play smoothly in-browser."
-      : "Convert or remux to H.264/AAC .mp4 (e.g. via HandBrake or ffmpeg) for direct browser playback.");
+      ? "Click Fix Audio (Remux) to stream browser-compatible audio."
+      : "Convert or remux to H.264/AAC .mp4 for direct browser playback.");
 }
 
 function saveProgressBeacon() {
@@ -515,6 +566,7 @@ function saveProgressBeacon() {
 
 function bindVideoEvents() {
   const { video, playerSpinner: spinner } = getDom();
+  if (!video) return;
 
   for (const [ev, hide] of [
     ["loadstart", false],
@@ -522,7 +574,7 @@ function bindVideoEvents() {
     ["canplay", true],
     ["playing", true],
   ]) {
-    video.addEventListener(ev, () => spinner.classList.toggle("hidden", hide));
+    video.addEventListener(ev, () => spinner?.classList.toggle("hidden", hide));
   }
 
   video.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -537,6 +589,7 @@ function bindVideoEvents() {
     showControlsTemporarily();
   });
   video.addEventListener("seeked", () => {
+    if (state.view !== "watch" || !state.currentEpisode) return;
     saveCurrentProgress({ immediate: true });
     updateTimeAndSeekUI();
     updateSkipIntroVisibility();
@@ -557,6 +610,7 @@ export function initPlayer(hooks = {}) {
     saveCurrentProgress,
     goNextEpisode,
     goPrevEpisode,
+    startAutoplayCountdown,
     cancelAutoplayCountdown,
     isAnyModalOpen: () => callbacks.isAnyModalOpen(),
     closeOpenModal: () => callbacks.closeOpenModal(),

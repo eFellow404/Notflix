@@ -53,6 +53,11 @@ export const state = {
   remuxOffsetSec: 0,
   pendingRemuxSeekSec: null,
 
+  // Offline mode & active object URLs
+  offlineMode: false,
+  activeOfflineObjectUrl: null,
+  activeOfflineSubtitleUrls: [],
+
   // Modal targets
   pendingRenameShowId: null,
   pendingDeleteShowId: null,

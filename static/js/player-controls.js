@@ -44,6 +44,11 @@ let tipVisible = false;
 let lastHoverLabel = "";
 let lastHoverLeft = null;
 let lastHoverRatio = 0;
+let lastTouchTapAt = 0;
+let lastTouchTapZone = "";
+let singleTouchTapTimer = null;
+let touchRippleTimer = null;
+let lastTouchTapHandledAt = 0;
 
 function getDom() {
   if (!dom) {
@@ -63,6 +68,11 @@ function getDom() {
       ctrlSpeedBtn: byId("ctrlSpeedBtn"),
       ctrlAutoplayBtn: byId("ctrlAutoplayBtn"),
       ctrlFullscreenBtn: byId("ctrlFullscreenBtn"),
+      playerTouchCenter: byId("playerTouchCenter"),
+      touchBackBtn: byId("touchBackBtn"),
+      touchPlayBtn: byId("touchPlayBtn"),
+      touchFwdBtn: byId("touchFwdBtn"),
+      touchSeekRipple: byId("touchSeekRipple"),
       playerControls: byId("playerControls"),
       upNextCard: byId("upNextCard"),
       skipIntroOverlay: byId("skipIntroOverlay"),
@@ -80,6 +90,11 @@ function getFullscreenElement() {
 
 export function exitFullscreenSafe() {
   if (!getFullscreenElement()) return;
+  try {
+    screen.orientation?.unlock?.();
+  } catch {
+    // Ignore orientation unlock restrictions
+  }
   (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
 }
 
@@ -88,13 +103,27 @@ function isStageFullscreen() {
 }
 
 function toggleFullscreen() {
-  const { stage } = getDom();
+  const { stage, video } = getDom();
   if (!stage) return;
   if (getFullscreenElement()) {
     exitFullscreenSafe();
   } else {
     const req = stage.requestFullscreen || stage.webkitRequestFullscreen;
-    req?.call(stage)?.catch?.(() => {});
+    if (typeof req === "function") {
+      Promise.resolve(req.call(stage))
+        .then(() => {
+          if (window.matchMedia?.("(pointer: coarse)")?.matches) {
+            screen.orientation?.lock?.("landscape")?.catch?.(() => {});
+          }
+        })
+        .catch(() => {
+          if (video && typeof video.webkitEnterFullscreen === "function") {
+            video.webkitEnterFullscreen();
+          }
+        });
+    } else if (video && typeof video.webkitEnterFullscreen === "function") {
+      video.webkitEnterFullscreen();
+    }
   }
 }
 
@@ -108,7 +137,28 @@ function clearTimer(key) {
 export function clearControlsTimers() {
   clearTimer("controlsHideTimer");
   clearTimer("clickToggleTimer");
+  if (singleTouchTapTimer) {
+    clearTimeout(singleTouchTapTimer);
+    singleTouchTapTimer = null;
+  }
+  if (touchRippleTimer) {
+    clearTimeout(touchRippleTimer);
+    touchRippleTimer = null;
+  }
   cachedSeekRect = null;
+}
+
+function showTouchSeekRipple(label, side) {
+  const { touchSeekRipple } = getDom();
+  if (!touchSeekRipple) return;
+  touchSeekRipple.textContent = label;
+  touchSeekRipple.classList.remove("hidden", "is-left", "is-right");
+  touchSeekRipple.classList.add(side === "left" ? "is-left" : "is-right");
+  if (touchRippleTimer) clearTimeout(touchRippleTimer);
+  touchRippleTimer = setTimeout(() => {
+    touchRippleTimer = null;
+    touchSeekRipple.classList.add("hidden");
+  }, 550);
 }
 
 export function pinControlsVisible() {
@@ -221,6 +271,7 @@ export function updateTransportStateUI() {
   const {
     video: v,
     ctrlPlayBtn,
+    touchPlayBtn,
     ctrlVolumeSlider,
     ctrlMuteBtn,
     ctrlSpeedBtn,
@@ -230,9 +281,10 @@ export function updateTransportStateUI() {
   if (!v) return;
 
   const playKey = v.paused ? "play" : "pause";
-  if (ctrlPlayBtn && playKey !== lastPlayIconKey) {
+  if (playKey !== lastPlayIconKey) {
     lastPlayIconKey = playKey;
-    ctrlPlayBtn.innerHTML = ICONS[playKey];
+    if (ctrlPlayBtn) ctrlPlayBtn.innerHTML = ICONS[playKey];
+    if (touchPlayBtn) touchPlayBtn.innerHTML = ICONS[playKey];
   }
 
   const effectiveVol = v.muted ? 0 : v.volume;
@@ -255,9 +307,11 @@ export function updateTransportStateUI() {
 
   if (ctrlAutoplayBtn && state.autoplayNext !== lastAutoplay) {
     lastAutoplay = state.autoplayNext;
+    const statusWord = state.autoplayNext ? "On" : "Off";
     ctrlAutoplayBtn.classList.toggle("is-on", state.autoplayNext);
     ctrlAutoplayBtn.setAttribute("aria-pressed", String(state.autoplayNext));
-    ctrlAutoplayBtn.textContent = state.autoplayNext ? "Autoplay: On" : "Autoplay: Off";
+    ctrlAutoplayBtn.setAttribute("aria-label", `Autoplay: ${statusWord}`);
+    ctrlAutoplayBtn.innerHTML = `<span class="hide-xs">Autoplay: </span><span class="show-xs-inline" aria-hidden="true">Auto: </span>${statusWord}`;
   }
 
   const fsKey = isStageFullscreen() ? "fsExit" : "fsEnter";
@@ -355,7 +409,48 @@ function bindCinemaControls() {
     if (ok) showToast("Reloading episode via ffmpeg remux…");
   });
 
+  video?.addEventListener("pointerup", (ev) => {
+    if (ev.pointerType !== "touch") return;
+    lastTouchTapHandledAt = Date.now();
+    const rect = stage?.getBoundingClientRect();
+    const relX = rect && rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
+    const zone = relX < 0.35 ? "left" : relX > 0.65 ? "right" : "center";
+
+    if (singleTouchTapTimer && lastTouchTapAt && lastTouchTapHandledAt - lastTouchTapAt < 280 && zone === lastTouchTapZone) {
+      clearTimeout(singleTouchTapTimer);
+      singleTouchTapTimer = null;
+      lastTouchTapAt = 0;
+      if (zone === "left") {
+        seekRelative(-10);
+        showTouchSeekRipple("↺ 10s", "left");
+      } else if (zone === "right") {
+        seekRelative(10);
+        showTouchSeekRipple("10s ↻", "right");
+      } else {
+        togglePlayPause();
+      }
+      return;
+    }
+
+    lastTouchTapAt = lastTouchTapHandledAt;
+    lastTouchTapZone = zone;
+    if (singleTouchTapTimer) clearTimeout(singleTouchTapTimer);
+    singleTouchTapTimer = setTimeout(() => {
+      singleTouchTapTimer = null;
+      if (!stage || !video) return;
+      if (stage.classList.contains("controls-hidden")) {
+        showControlsTemporarily();
+      } else if (!video.paused) {
+        stage.classList.add("controls-hidden");
+        clearTimer("controlsHideTimer");
+      } else {
+        showControlsTemporarily();
+      }
+    }, 260);
+  });
+
   video?.addEventListener("click", () => {
+    if (Date.now() - lastTouchTapHandledAt < 450) return;
     if (state.clickToggleTimer) {
       clearTimer("clickToggleTimer");
       return;
@@ -367,8 +462,24 @@ function bindCinemaControls() {
   });
 
   video?.addEventListener("dblclick", () => {
+    if (Date.now() - lastTouchTapHandledAt < 450) return;
     clearTimer("clickToggleTimer");
     toggleFullscreen();
+  });
+
+  onById("touchPlayBtn", "click", (ev) => {
+    ev.stopPropagation();
+    togglePlayPause();
+  });
+  onById("touchBackBtn", "click", (ev) => {
+    ev.stopPropagation();
+    seekRelative(-10);
+    showTouchSeekRipple("↺ 10s", "left");
+  });
+  onById("touchFwdBtn", "click", (ev) => {
+    ev.stopPropagation();
+    seekRelative(10);
+    showTouchSeekRipple("10s ↻", "right");
   });
 
   stage?.addEventListener("mousemove", () => showControlsTemporarily({ fromMouseMove: true }));
@@ -522,6 +633,7 @@ function bindCinemaControls() {
         controlHooks.seekToTime(target);
       }
       controlHooks.saveCurrentProgress({ immediate: true });
+      if (ev.pointerType === "touch") hideSeekHover();
     } else {
       state.pendingRemuxSeekSec = null;
       hideSeekHover();

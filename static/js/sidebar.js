@@ -10,6 +10,13 @@ import {
 } from "./utils.js";
 import { compactEpisodeBadge, findGroupKeyForEpisode } from "./seasons.js";
 import { getEpisodeById, setLinkedList, state } from "./state.js";
+import {
+  cancelOfflineDownload,
+  getDownloadStatus,
+  openOfflineModal,
+  saveEpisodeOffline,
+  saveSeasonOffline,
+} from "./offline.js";
 
 let callbacks = {
   onBeforeEpisodeSwitch: async () => {},
@@ -151,6 +158,7 @@ function formatEpisodeMetaTime(ep) {
 }
 
 function createEpisodeThumbnail(ep) {
+  if (state.offlineMode) return null;
   const img = el("img", {
     className: "ep-thumb",
     loading: "lazy",
@@ -163,6 +171,40 @@ function createEpisodeThumbnail(ep) {
     img.classList.add("loaded");
   }
   return img;
+}
+
+function applyOfflineBtnState(btn, epId) {
+  if (!btn) return;
+  const status = getDownloadStatus(epId);
+  btn.classList.remove("is-saved", "is-downloading");
+  if (status?.state === "downloading") {
+    btn.classList.add("is-downloading");
+    btn.textContent = status.percent !== null ? `${status.percent}%` : "…";
+    btn.title = "Downloading for offline playback (click to cancel)";
+    btn.setAttribute("aria-label", "Cancel offline download");
+  } else if (status?.state === "queued") {
+    btn.classList.add("is-downloading");
+    btn.textContent = "…";
+    btn.title = "Queued for offline download (click to cancel)";
+    btn.setAttribute("aria-label", "Cancel queued download");
+  } else if (status?.state === "saved") {
+    btn.classList.add("is-saved");
+    btn.textContent = "✓";
+    btn.title = "Saved offline (click to manage)";
+    btn.setAttribute("aria-label", "Saved offline");
+  } else {
+    btn.textContent = "↓";
+    btn.title = "Save episode for offline viewing";
+    btn.setAttribute("aria-label", "Save episode offline");
+  }
+}
+
+export function refreshSidebarOfflineButtons() {
+  const listEl = byId("episodeList");
+  if (!listEl) return;
+  for (const btn of listEl.querySelectorAll("[data-offline-ep]")) {
+    applyOfflineBtnState(btn, btn.dataset.offlineEp);
+  }
 }
 
 function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive = false } = {}) {
@@ -214,6 +256,16 @@ function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive 
 
     const showProgress = isActive || (ep.progress_percent > 0 && ep.progress_percent < 100);
 
+    let offlineBtn = null;
+    if (!allowReorder && !state.offlineMode) {
+      offlineBtn = el("button", {
+        className: "ep-offline-btn",
+        type: "button",
+        dataset: { offlineEp: ep.id },
+      });
+      applyOfflineBtnState(offlineBtn, ep.id);
+    }
+
     const rightControls = allowReorder
       ? el(
           "div",
@@ -248,6 +300,8 @@ function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive 
             "↓"
           )
         )
+      : offlineBtn
+      ? el("div", { className: "ep-row-actions" }, offlineBtn)
       : null;
 
     const cardClasses = ["ep-row-card"];
@@ -323,7 +377,8 @@ export function renderSeasonSidebar({ scrollToActive = false } = {}) {
     state.activeGroupKey = findGroupKeyForEpisode(groups, state.currentEpisode?.id);
   }
 
-  const canManage = state.activeShow.can_manage !== false;
+  const canManage = state.activeShow.can_manage !== false && !state.offlineMode;
+  byId("downloadSeasonBtn")?.classList.toggle("hidden", state.offlineMode);
   byId("rescanShowBtn")?.classList.toggle("hidden", !canManage);
   const toggleReorderBtn = byId("toggleReorderBtn");
   toggleReorderBtn?.classList.toggle("hidden", !canManage);
@@ -369,6 +424,23 @@ export function initSidebar(hooks = {}) {
   });
 
   onById("episodeList", "click", async (ev) => {
+    const offlineBtn = ev.target.closest("[data-offline-ep]");
+    if (offlineBtn) {
+      ev.stopPropagation();
+      const epId = offlineBtn.dataset.offlineEp;
+      const status = getDownloadStatus(epId);
+      if (status?.state === "downloading" || status?.state === "queued") {
+        cancelOfflineDownload(epId);
+        showToast("Offline download canceled.");
+      } else if (status?.state === "saved") {
+        openOfflineModal();
+      } else {
+        const ep = getEpisodeById(epId);
+        if (ep) saveEpisodeOffline(ep, state.activeShow);
+      }
+      return;
+    }
+
     const moveBtn = ev.target.closest("[data-move-ep]");
     if (moveBtn) {
       ev.stopPropagation();
@@ -394,6 +466,12 @@ export function initSidebar(hooks = {}) {
     const epId = card.dataset.selectEp;
     if (state.currentEpisode && state.currentEpisode.id === epId) return;
     await callbacks.onBeforeEpisodeSwitch();
+    if (state.offlineMode) {
+      if (state.linkedList) state.linkedList.current_id = epId;
+      const ep = getEpisodeById(epId);
+      if (ep) callbacks.onEpisodeSelected(ep);
+      return;
+    }
     try {
       const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/select`, {
         method: "POST",
@@ -440,6 +518,14 @@ export function initSidebar(hooks = {}) {
       searchDebounceTimer = null;
       renderFilteredEpisodeList();
     }, 80);
+  });
+
+  onById("downloadSeasonBtn", "click", () => {
+    if (!state.activeShow || !state.linkedList) return;
+    const groups = state.episodeGroups || [];
+    const activeGroup = groups.find((g) => g.key === state.activeGroupKey) || groups[0] || null;
+    const eps = activeGroup ? activeGroup.episodes : state.linkedList.episodes || [];
+    saveSeasonOffline(eps, state.activeShow);
   });
 
   onById("toggleReorderBtn", "click", () => {

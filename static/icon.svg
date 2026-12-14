@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <defs>
+    <linearGradient id="nfFrame" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#23293d" />
+      <stop offset="100%" stop-color="#111521" />
+    </linearGradient>
+    <linearGradient id="nfAccent" x1="4" y1="5" x2="28" y2="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b4a" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="4" width="28" height="24" rx="6.5" fill="url(#nfFrame)" stroke="url(#nfAccent)" stroke-width="1.6" />
+  <rect x="6.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <rect x="14.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <rect x="22.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <rect x="6.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <rect x="14.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <rect x="22.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
+  <path d="M13.2 11.4C13.2 10.65 14.02 10.18 14.66 10.57L21.9 14.97C22.52 15.35 22.52 16.25 21.9 16.63L14.66 21.03C14.02 21.42 13.2 20.95 13.2 20.2V11.4Z" fill="url(#nfAccent)" />
+</svg>

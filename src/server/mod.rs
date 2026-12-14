@@ -293,6 +293,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/episodes/{id}/stream",
             get(episodes::handle_stream_get).head(episodes::handle_stream_head),
+        )
+        .route(
+            "/api/episodes/{id}/download",
+            get(episodes::handle_download_get).head(episodes::handle_download_head),
         );
 
     if uploads_enabled {
@@ -318,6 +322,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/",
             get(assets::handle_index_get).head(assets::handle_index_head),
+        )
+        .route(
+            "/sw.js",
+            get(assets::handle_sw_get).head(assets::handle_sw_head),
+        )
+        .route(
+            "/manifest.json",
+            get(assets::handle_manifest_get).head(assets::handle_manifest_head),
         )
         .route(
             "/static/{*path}",

@@ -32,6 +32,7 @@ Both binaries embed the exact same web UI (`rust-embed`) and SQLite engine (`rus
 - **Automatic Timeplace Saving**: Persists playback position periodically, on pause/seek/episode switch, and on tab close (`navigator.sendBeacon`), resuming right where you stopped.
 - **Automatic Subtitles (`.srt` & `.vtt`)**: Discovers subtitle tracks alongside video files or inside `Subs/` / `Subtitles/` subfolders, converts `.srt` (UTF-8 & Latin-1) to WebVTT in pure Rust, and provides a fullscreen **CC** toggle (`C`).
 - **On-the-Fly Audio Track Switching & Remuxing**: Uses `ffprobe` to detect browser-incompatible surround/media audio codecs (AC3, EAC3, DTS, TrueHD) and streams lossless video + stereo AAC audio via `ffmpeg` (`-c:v copy`) with a one-click **Fix Audio (Remux)** fallback.
+- **Mobile-Friendly PWA & Offline Downloads**: Designed for phones and tablets (touch player overlay, double-tap ±10s seek, edge-to-edge player, installable PWA). Save individual episodes, movies, or full seasons inside Notflix for Offline Mode playback (with cached subtitles, Skip Intro, and automatic progress sync on reconnect), or download original files straight to your device (`?remux=1` optional).
 
 ### 100% Server-Side Intro & Outro Detection
 - **4-Stage Automated Pipeline** (zero browser video scanning):

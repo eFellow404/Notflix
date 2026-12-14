@@ -1,12 +1,25 @@
-import { api, byId, onById, storageGet } from "./js/utils.js";
+import { api, byId, onById, showToast, storageGet } from "./js/utils.js";
 import { state } from "./js/state.js";
 import { initIntro } from "./js/intro.js";
-import { initSidebar, renderSeasonSidebar } from "./js/sidebar.js";
+import {
+  initSidebar,
+  refreshSidebarOfflineButtons,
+  renderSeasonSidebar,
+} from "./js/sidebar.js";
 import { initUpdater } from "./js/updater.js";
 import { applyServerModeUI, checkAuthStatus, initAuth, showAuthGate } from "./js/auth.js";
 import { initUpload, openUploadModal } from "./js/upload.js";
 import {
+  getOfflineCount,
+  getStoredOfflineProfile,
+  initOffline,
+  refreshOfflineCache,
+  syncPendingOfflineProgress,
+} from "./js/offline.js";
+import {
   backToLibrary,
+  handleDownloadFileButtonClick,
+  handleOfflineEpisodeButtonClick,
   initPlayer,
   loadEpisode,
   openShow,
@@ -14,6 +27,7 @@ import {
   saveCurrentProgress,
   seekToTime,
   stopPlaybackForLogout,
+  updateCurrentEpisodeOfflineUI,
   updatePlayerControlsUI,
 } from "./js/player.js";
 import {
@@ -23,6 +37,7 @@ import {
   isAnyModalOpen,
   loadLibrary,
   openAddModal,
+  renderLibrary,
   resetLibraryFilters,
 } from "./js/library.js";
 
@@ -38,7 +53,35 @@ async function loadAuthenticatedApp() {
   } catch {
     // Ignore transient health check failure
   }
+  await refreshOfflineCache();
+  await syncPendingOfflineProgress().catch(() => 0);
   await loadLibrary();
+}
+
+async function attemptReconnect({ silent = false } = {}) {
+  try {
+    await checkAuthStatus();
+  } catch (err) {
+    if (!err?.status && !silent) {
+      showToast("Still offline — server could not be reached.");
+    }
+    return false;
+  }
+
+  state.offlineMode = false;
+  if (state.authEnabled) {
+    applyServerModeUI();
+    if (!state.currentUser) {
+      showAuthGate();
+      return false;
+    }
+  } else {
+    initUpdater();
+  }
+
+  await loadAuthenticatedApp();
+  if (!silent) showToast("Back online.", "success");
+  return true;
 }
 
 function wireModules() {
@@ -83,6 +126,9 @@ function wireModules() {
   for (const id of ["openAddModalBtn", "emptyAddBtn"]) {
     onById(id, "click", handleAddTrigger);
   }
+  onById("offlineEpBtn", "click", handleOfflineEpisodeButtonClick);
+  onById("downloadFileBtn", "click", handleDownloadFileButtonClick);
+  onById("offlineReconnectBtn", "click", () => attemptReconnect());
 
   window.addEventListener("popstate", (ev) => {
     if (ev.state?.view === "watch" && ev.state.showId) {
@@ -91,6 +137,14 @@ function wireModules() {
       }
     } else if (state.view === "watch") {
       backToLibrary({ fromPopState: true });
+    }
+  });
+
+  window.addEventListener("online", () => {
+    if (state.offlineMode) {
+      void attemptReconnect({ silent: true });
+    } else {
+      void syncPendingOfflineProgress().catch(() => 0);
     }
   });
 }
@@ -108,13 +162,55 @@ function restorePreferences() {
 }
 
 async function init() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
   wireModules();
   restorePreferences();
   updatePlayerControlsUI();
 
+  await initOffline({
+    onOfflineChanged: ({ progressOnly = false } = {}) => {
+      updateCurrentEpisodeOfflineUI();
+      refreshSidebarOfflineButtons();
+      if (
+        !progressOnly &&
+        state.view === "library" &&
+        (state.shows.length > 0 || state.offlineMode)
+      ) {
+        if (state.offlineMode) {
+          void loadLibrary();
+        } else {
+          renderLibrary();
+        }
+      }
+    },
+    onPlayOfflineEpisode: async (showId, epId) => {
+      await openShow(showId, { autoPlay: true, episodeId: epId });
+    },
+  });
+
   try {
     await checkAuthStatus();
-  } catch {
+  } catch (err) {
+    if (!err?.status) {
+      const profile = getStoredOfflineProfile();
+      if (profile?.authEnabled) {
+        state.authEnabled = true;
+        state.currentUser = profile.user || null;
+        applyServerModeUI();
+      } else {
+        state.authEnabled = false;
+      }
+      await refreshOfflineCache();
+      if (getOfflineCount() > 0) {
+        state.offlineMode = true;
+        await loadLibrary();
+        showToast("Offline mode — showing saved downloads.");
+        return;
+      }
+    }
     state.authEnabled = false;
   }
 

@@ -1022,3 +1022,132 @@ async fn test_show_poster_serves_cached_poster_and_local_overrides() {
         cached_path.display()
     );
 }
+
+#[tokio::test]
+async fn test_download_endpoints_and_pwa_assets() {
+    let srv = TestServer::start().await;
+    fs::write(
+        srv.show_dir.join("S01E01.srt"),
+        "1\n00:00:01,000 --> 00:00:03,000\nHello offline world\n",
+    )
+    .unwrap();
+    let (_, ep_ids) = srv.create_show("Download Test").await;
+    let ep1_id = &ep_ids[0];
+
+    // Full download GET with Content-Disposition attachment
+    let (status, headers, body) = srv
+        .raw_request(
+            "GET",
+            &format!("/api/episodes/{ep1_id}/download"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("accept-ranges").map(String::as_str),
+        Some("bytes")
+    );
+    let disp = headers.get("content-disposition").unwrap();
+    assert!(disp.starts_with("attachment; filename=\""));
+    assert!(disp.contains("Download Test - S01E01"));
+    assert!(disp.contains(".mp4"));
+    assert_eq!(body, b"FIRST-EPISODE-BYTES-ABCDEFGHIJ");
+
+    // Partial 206 resume range on download
+    let (status, headers, body) = srv
+        .raw_request(
+            "GET",
+            &format!("/api/episodes/{ep1_id}/download"),
+            &[("Range", "bytes=0-12")],
+            None,
+        )
+        .await;
+    assert_eq!(status, 206);
+    assert_eq!(
+        headers.get("content-range").map(String::as_str),
+        Some("bytes 0-12/30")
+    );
+    assert!(headers
+        .get("content-disposition")
+        .unwrap()
+        .starts_with("attachment;"));
+    assert_eq!(body, b"FIRST-EPISODE");
+
+    // HEAD download returns length + Content-Disposition with empty body
+    let (status, headers, body) = srv
+        .raw_request(
+            "HEAD",
+            &format!("/api/episodes/{ep1_id}/download"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-length").map(String::as_str),
+        Some("30")
+    );
+    assert!(headers
+        .get("content-disposition")
+        .unwrap()
+        .starts_with("attachment;"));
+    assert!(body.is_empty());
+
+    // Subtitle ?download=1 returns attachment header + WebVTT
+    let (status, headers, body) = srv
+        .raw_request(
+            "GET",
+            &format!("/api/episodes/{ep1_id}/subtitles/0?download=1"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(headers.get("content-disposition").unwrap().contains(".vtt"));
+    let vtt = String::from_utf8(body).unwrap();
+    assert!(vtt.contains("WEBVTT"));
+    assert!(vtt.contains("Hello offline world"));
+
+    // PWA Service Worker, Web Manifest, icon.svg, and offline.js
+    let (status, headers, sw_body) = srv.raw_request("GET", "/sw.js", &[], None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        headers.get("service-worker-allowed").map(String::as_str),
+        Some("/")
+    );
+    assert!(String::from_utf8(sw_body)
+        .unwrap()
+        .contains("notflix-offline-media-v1"));
+
+    let (status, headers, manifest_body) =
+        srv.raw_request("GET", "/manifest.json", &[], None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/manifest+json; charset=utf-8")
+    );
+    let manifest: Value = serde_json::from_slice(&manifest_body).unwrap();
+    assert_eq!(manifest["name"], "Notflix");
+    assert_eq!(manifest["display"], "standalone");
+
+    let (status, headers, _) = srv.raw_request("GET", "/static/icon.svg", &[], None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml")
+    );
+
+    let (status, headers, _) = srv
+        .raw_request("GET", "/static/js/offline.js", &[], None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("application/javascript; charset=utf-8")
+    );
+}

@@ -829,6 +829,16 @@ async fn test_chunked_uploads_visibility_watch_isolation_roles_and_cleanup() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    let (status, _, _) = h
+        .send(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/download"),
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
     for other_cookie in [&admin_cookie, &carol_cookie] {
         let (status, _, _) = h
             .json_req(
@@ -844,6 +854,16 @@ async fn test_chunked_uploads_visibility_watch_isolation_roles_and_cleanup() {
             .send(
                 "GET",
                 &format!("/api/episodes/{priv_ep_id}/stream"),
+                &[("Cookie", other_cookie.as_str())],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _, _) = h
+            .send(
+                "GET",
+                &format!("/api/episodes/{priv_ep_id}/download"),
                 &[("Cookie", other_cookie.as_str())],
                 Vec::new(),
             )
@@ -870,6 +890,24 @@ async fn test_chunked_uploads_visibility_watch_isolation_roles_and_cleanup() {
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    // Bob (the owner) can download his own private episode
+    let (status, hdrs, dl_bytes) = h
+        .send(
+            "GET",
+            &format!("/api/episodes/{priv_ep_id}/download"),
+            &[("Cookie", bob_cookie.as_str())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let disp = hdrs
+        .get("content-disposition")
+        .and_then(|v| v.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(disp.starts_with("attachment;"));
+    assert_eq!(dl_bytes, ep1_bytes);
 
     // Owner Bob can access storyboard (200) and gets 400 on invalid preview timestamp
     let (status, _, bob_sb) = h

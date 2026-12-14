@@ -206,6 +206,10 @@ journalctl -u notflix-server -f
 ### Automatic Intros, Outros & Hover Previews
 - When a TV show with 2+ episodes is uploaded, added, or rescanned—and proactively in the background even with no clients connected (`NOTFLIX_BACKGROUND_SCAN=0` to disable)—the server runs intro & outro detection (chapters → 8 kHz FFT spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) across all available CPU cores and pre-generates episode thumbnails and `240×135` sprite-sheet storyboards ahead of playback.
 
+### Mobile App & Offline Downloads
+- Install Notflix to your phone or tablet home screen as a PWA (`Add to Home Screen`) over HTTPS (such as `tailscale serve`).
+- Tap **↓ Save Offline** or **↓ Season** to store videos and subtitles in browser storage for Offline Mode playback on flights/commutes, or **⤓ Download File** to save the video file directly to your device (with HTTP 206 resume support). Local watch progress automatically syncs back to your server account when you reconnect; signing out clears cached offline media for privacy.
+
 ### Managing Uploads & Account Settings
 - **Rename / Change Visibility:** Click the edit icon on any show or movie you own to rename it or toggle **Shared** / **Private**.
 - **Delete:** Deleting a browser-uploaded show/movie removes both the database entry and its files under `--media-root/{tv|movies}/` to reclaim disk space; deleting an admin-imported server folder only removes it from the database.

@@ -87,11 +87,52 @@ export function updateAudioButtonUI() {
 
 export function clearVideoSubtitles() {
   const video = byId("videoPlayer");
-  for (const trackEl of video.querySelectorAll("track")) {
+  for (const trackEl of video?.querySelectorAll("track") || []) {
     trackEl.remove();
   }
+  for (const url of state.activeOfflineSubtitleUrls || []) {
+    URL.revokeObjectURL(url);
+  }
+  state.activeOfflineSubtitleUrls = [];
   state.subtitleTracks = [];
   state.activeSubtitleIndex = -1;
+  syncSubtitleTrackModes();
+}
+
+export function loadOfflineSubtitleTracks(subtitles = []) {
+  clearVideoSubtitles();
+  const video = byId("videoPlayer");
+  if (!video || !Array.isArray(subtitles) || subtitles.length === 0) return;
+
+  state.subtitleTracks = subtitles.map((t, idx) => ({
+    index: t.index ?? idx,
+    label: t.label || t.lang || `Track ${idx + 1}`,
+    lang: t.lang || "und",
+  }));
+
+  for (const t of subtitles) {
+    if (!t.vttText) continue;
+    const blobUrl = URL.createObjectURL(new Blob([t.vttText], { type: "text/vtt; charset=utf-8" }));
+    state.activeOfflineSubtitleUrls.push(blobUrl);
+    const tr = document.createElement("track");
+    tr.kind = "subtitles";
+    tr.label = t.label || t.lang || "Subtitles";
+    tr.srclang = t.lang || "und";
+    tr.src = blobUrl;
+    video.appendChild(tr);
+  }
+
+  const pref = readSubtitlePref();
+  if (pref.enabled && state.subtitleTracks.length > 0) {
+    let idx = -1;
+    if (pref.lang) {
+      const wanted = pref.lang.toLowerCase();
+      idx = state.subtitleTracks.findIndex((t) => (t.lang || "").toLowerCase() === wanted);
+    }
+    state.activeSubtitleIndex = idx >= 0 ? idx : 0;
+  } else {
+    state.activeSubtitleIndex = -1;
+  }
   syncSubtitleTrackModes();
 }
 

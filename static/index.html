@@ -2,8 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Notflix</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -35,15 +42,27 @@
     </div>
     <div class="topbar-right">
       <button id="navLibraryBtn" class="btn btn-ghost hidden" type="button">← Library</button>
-      <button id="updateBtn" class="btn btn-ghost btn-sm" type="button" title="Check for updates">↻ Updates</button>
+      <button id="offlineBtn" class="btn btn-ghost btn-sm" type="button" title="Offline Downloads">
+        ↓ <span class="hide-xs">Offline</span>
+        <span id="offlineCountBadge" class="offline-count-badge hidden"></span>
+      </button>
+      <button id="updateBtn" class="btn btn-ghost btn-sm" type="button" title="Check for updates">↻ <span class="hide-xs">Updates</span></button>
       <button id="accountBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Account &amp; settings"></button>
-      <button id="openAddModalBtn" class="btn btn-primary" type="button">+ Add TV Folder</button>
+      <button id="openAddModalBtn" class="btn btn-primary" type="button">+ <span id="openAddModalLabel" class="hide-xs">Add TV Folder</span><span class="show-xs-inline">Add</span></button>
     </div>
   </header>
 
   <main class="main-shell">
     <!-- LIBRARY VIEW -->
     <section id="libraryView" class="view">
+      <div id="offlineModeBanner" class="offline-banner hidden">
+        <div class="offline-banner-text">
+          <span class="pill pill-accent">Offline Mode</span>
+          <span>Showing your saved offline downloads</span>
+        </div>
+        <button id="offlineReconnectBtn" class="btn btn-secondary btn-xs" type="button">Reconnect</button>
+      </div>
+
       <section id="continueSection" class="continue-section hidden" aria-label="Continue Watching">
         <div class="continue-section-header">
           <h2>Continue Watching</h2>
@@ -126,6 +145,16 @@
             <div id="playerSpinner" class="player-spinner hidden" aria-label="Loading video">
               <div class="spinner-ring"></div>
             </div>
+
+            <!-- Touch Center Overlay Controls (visible on touch devices when controls show) -->
+            <div id="playerTouchCenter" class="player-touch-center">
+              <button id="touchBackBtn" class="touch-ctrl-btn" type="button" aria-label="Back 10 seconds">-10</button>
+              <button id="touchPlayBtn" class="touch-ctrl-btn touch-ctrl-play" type="button" aria-label="Play or Pause"></button>
+              <button id="touchFwdBtn" class="touch-ctrl-btn" type="button" aria-label="Forward 10 seconds">+10</button>
+            </div>
+
+            <!-- Double-Tap Seek Ripple -->
+            <div id="touchSeekRipple" class="touch-seek-ripple hidden" aria-hidden="true"></div>
 
             <!-- Cinema Top Bar (visible on hover/pause & in fullscreen) -->
             <div id="playerTopBar" class="player-top-bar">
@@ -218,6 +247,8 @@
               <span id="metaIntroStatus" class="utility-status hidden"></span>
             </div>
             <div class="utility-right-group">
+              <button id="offlineEpBtn" class="btn btn-ghost btn-xs" type="button" title="Save in Notflix for offline playback">↓ Save Offline</button>
+              <button id="downloadFileBtn" class="btn btn-ghost btn-xs" type="button" title="Download video file to your device">⤓ Download File</button>
               <button id="toggleShortcutsBtn" class="btn btn-ghost btn-xs" type="button" aria-expanded="false">⌨ Shortcuts</button>
             </div>
           </div>
@@ -269,6 +300,9 @@
           <div class="sidebar-header">
             <h3>Episodes</h3>
             <div class="sidebar-header-actions">
+              <button id="downloadSeasonBtn" class="btn btn-ghost btn-xs" type="button" title="Save all episodes in this season for offline viewing">
+                ↓ Season
+              </button>
               <button id="rescanShowBtn" class="btn btn-secondary btn-xs" type="button" title="Check folder for added or removed video files">
                 ↻ Rescan
               </button>
@@ -709,6 +743,42 @@
         </label>
         <button id="registerSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Account</button>
       </form>
+    </div>
+  </div>
+
+  <!-- OFFLINE DOWNLOADS MODAL -->
+  <div id="offlineModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="offlineModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="offline-modal-title-wrap">
+          <h2 id="offlineModalTitle">Offline Downloads</h2>
+          <span id="offlineConnBadge" class="pill">Online</span>
+        </div>
+        <button id="closeOfflineModalBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="account-summary-card">
+          <div id="offlineStorageText" class="muted small">Checking offline storage…</div>
+          <div id="offlineStorageBarWrap" class="progress-track hidden">
+            <div id="offlineStorageFill" class="progress-fill complete"></div>
+          </div>
+        </div>
+
+        <div id="offlineQueueSection" class="account-section-card hidden">
+          <h3>Downloading</h3>
+          <div id="offlineQueueList" class="offline-list"></div>
+        </div>
+
+        <div id="offlineEmptyState" class="empty-filter hidden">
+          No videos saved for offline playback yet. Open any show or movie and tap “Save Offline” or “↓ Season”.
+        </div>
+
+        <div id="offlineSavedList" class="offline-saved-groups"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="clearAllOfflineBtn" class="btn btn-danger btn-sm" type="button" disabled>Clear All</button>
+        <button id="closeOfflineFooterBtn" class="btn btn-primary btn-sm" type="button">Close</button>
+      </div>
     </div>
   </div>
 

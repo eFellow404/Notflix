@@ -60,6 +60,56 @@ pub fn guess_video_mime(file_path: &Path) -> String {
         .to_string()
 }
 
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '"' | ':' | '*' | '?' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "video".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build an RFC 6266 / RFC 5987 `Content-Disposition: attachment` header value with both
+/// an ASCII fallback `filename` and UTF-8 `filename*`.
+pub fn content_disposition_attachment(filename: &str) -> HeaderValue {
+    let clean = sanitize_attachment_filename(filename);
+    let ascii_fallback: String = clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '"' | '\\' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::with_capacity(clean.len());
+    for b in clean.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(*b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let hdr = format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}");
+    HeaderValue::from_str(&hdr).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
 /// Parse an HTTP `Range` header into an inclusive `(start, end)` byte tuple.
 ///
 /// Returns `Ok(None)` if `range_header` is empty, or `Err` if the requested byte
@@ -126,6 +176,25 @@ pub async fn stream_video_file(
     file_path: &Path,
     range_header: Option<&str>,
     head_only: bool,
+) -> Response {
+    stream_video_file_inner(file_path, range_header, head_only, None).await
+}
+
+/// Serve a local video file as a resumable `Content-Disposition: attachment` download.
+pub async fn stream_video_download(
+    file_path: &Path,
+    range_header: Option<&str>,
+    head_only: bool,
+    download_filename: &str,
+) -> Response {
+    stream_video_file_inner(file_path, range_header, head_only, Some(download_filename)).await
+}
+
+async fn stream_video_file_inner(
+    file_path: &Path,
+    range_header: Option<&str>,
+    head_only: bool,
+    download_filename: Option<&str>,
 ) -> Response {
     let metadata = match tokio::fs::metadata(file_path).await {
         Ok(meta) if meta.is_file() => meta,
@@ -198,6 +267,12 @@ pub async fn stream_video_file(
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(name) = download_filename {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            content_disposition_attachment(name),
+        );
+    }
     resp
 }
 
@@ -265,6 +340,25 @@ pub async fn stream_remuxed_video(
     start_sec: f64,
     audio_index: Option<usize>,
 ) -> Response {
+    stream_remuxed_video_inner(file_path, start_sec, audio_index, None).await
+}
+
+/// Stream a local video file remuxed on the fly into fragmented MP4 with AAC stereo audio
+/// as a `Content-Disposition: attachment` download.
+pub async fn stream_remuxed_download(
+    file_path: &Path,
+    audio_index: Option<usize>,
+    download_filename: &str,
+) -> Response {
+    stream_remuxed_video_inner(file_path, 0.0, audio_index, Some(download_filename)).await
+}
+
+async fn stream_remuxed_video_inner(
+    file_path: &Path,
+    start_sec: f64,
+    audio_index: Option<usize>,
+    download_filename: Option<&str>,
+) -> Response {
     match tokio::fs::metadata(file_path).await {
         Ok(meta) if meta.is_file() => {}
         _ => {
@@ -321,5 +415,11 @@ pub async fn stream_remuxed_video(
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(name) = download_filename {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            content_disposition_attachment(name),
+        );
+    }
     resp
 }

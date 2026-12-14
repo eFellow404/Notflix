@@ -14,6 +14,12 @@ import {
 } from "./utils.js";
 import { state } from "./state.js";
 import { closeAllModals, registerModal } from "./library-modals.js";
+import {
+  clearOfflineForCurrentScope,
+  clearOfflineProfile,
+  refreshOfflineCache,
+  saveOfflineProfile,
+} from "./offline.js";
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const AUTH_SECRET_INPUTS = [
@@ -74,6 +80,7 @@ export async function checkAuthStatus() {
     state.needsSetup = Boolean(res.needs_setup);
     state.signupEnabled = Boolean(res.signup_enabled);
     state.currentUser = res.user || null;
+    saveOfflineProfile(state.authEnabled, state.currentUser);
     return res;
   } catch (err) {
     // 404 or missing endpoint means standard local notflix without auth
@@ -82,6 +89,7 @@ export async function checkAuthStatus() {
       state.needsSetup = false;
       state.signupEnabled = false;
       state.currentUser = null;
+      saveOfflineProfile(false, null);
       return { auth_enabled: false, needs_setup: false, signup_enabled: false, user: null };
     }
     throw err;
@@ -110,7 +118,7 @@ export function applyServerModeUI() {
   }
 
   const textMap = {
-    openAddModalBtn: "+ Add Media",
+    openAddModalLabel: "Add Media",
     emptyAddBtn: "+ Add Your First Media",
     emptyLibraryTitle: "No media added yet",
     emptyLibraryDesc:
@@ -177,6 +185,8 @@ async function submitAuthAction({ btnId, busyLabel, endpoint, payload, onSuccess
     });
     state.currentUser = res.user;
     handlingUnauthorized = false;
+    saveOfflineProfile(state.authEnabled, state.currentUser);
+    await refreshOfflineCache();
     onSuccess?.(res);
     hideAuthGate();
     applyServerModeUI();
@@ -354,6 +364,8 @@ async function handleChangePassword(ev) {
 
 async function handleSignOut() {
   await withButtonBusy(byId("signOutBtn"), "Signing Out…", async () => {
+    await clearOfflineForCurrentScope().catch(() => {});
+    clearOfflineProfile();
     try {
       await api("/api/auth/logout", { method: "POST", skipAuthRedirect: true, body: "{}" });
     } catch {

@@ -27,10 +27,22 @@ import {
   clearVideoSubtitles,
   initPlayerTracks,
   loadEpisodeTracks,
+  loadOfflineSubtitleTracks,
   startRemuxStream,
   syncSubtitleTrackModes,
   updateAudioButtonUI,
 } from "./player-tracks.js";
+import {
+  buildOfflineShowData,
+  cancelOfflineDownload,
+  getDownloadStatus,
+  isEpisodeOffline,
+  openOfflineModal,
+  resolveOfflinePlaybackSource,
+  saveEpisodeOffline,
+  saveOfflineProgressLocal,
+  triggerFileDownload,
+} from "./offline.js";
 import {
   clearControlsTimers,
   exitFullscreenSafe,
@@ -58,6 +70,49 @@ let callbacks = {
 
 let dom = null;
 let returningToLibrary = false;
+let episodeLoadToken = 0;
+
+function revokeActiveOfflineUrls() {
+  if (state.activeOfflineObjectUrl) {
+    URL.revokeObjectURL(state.activeOfflineObjectUrl);
+    state.activeOfflineObjectUrl = null;
+  }
+}
+
+export function updateCurrentEpisodeOfflineUI() {
+  const btn = byId("offlineEpBtn");
+  const dlBtn = byId("downloadFileBtn");
+  const ep = state.currentEpisode;
+  if (!btn) return;
+  if (!ep) {
+    btn.classList.add("hidden");
+    return;
+  }
+
+  const status = getDownloadStatus(ep.id);
+  btn.classList.remove("is-on", "is-saved", "is-downloading", "hidden");
+  if (status?.state === "downloading" || status?.state === "queued") {
+    btn.classList.add("is-on");
+    btn.textContent =
+      status.percent !== null && status.percent !== undefined
+        ? `↓ ${status.percent}%`
+        : "↓ Saving…";
+    btn.title = "Click to cancel offline download";
+  } else if (status?.state === "saved") {
+    btn.classList.add("is-on");
+    btn.textContent = "✓ Saved Offline";
+    btn.title = "Saved for offline playback (click to manage offline downloads)";
+  } else if (state.offlineMode) {
+    btn.classList.add("hidden");
+  } else {
+    btn.textContent = "↓ Save Offline";
+    btn.title = "Save in Notflix for offline playback";
+  }
+
+  if (dlBtn) {
+    dlBtn.classList.toggle("hidden", state.offlineMode && status?.state !== "saved");
+  }
+}
 
 function getDom() {
   if (!dom) {
@@ -174,6 +229,8 @@ export function refreshCurrentLinksUI() {
 
 export function loadEpisode(episode, { autoPlay = true } = {}) {
   cancelAutoplayCountdown();
+  revokeActiveOfflineUrls();
+  const loadToken = ++episodeLoadToken;
   const canonical = getEpisodeById(episode.id) || episode;
   let startAt = 0;
   if (canonical.position_sec > 1) {
@@ -229,19 +286,51 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
 
   refreshCurrentLinksUI();
 
-  if (video) {
-    video.pause();
-    video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
-    video.load();
+  const attachNetworkSource = () => {
+    if (video) {
+      video.pause();
+      video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
+      video.load();
+    }
+    loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
+    resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
+  };
+
+  if (isEpisodeOffline(canonical.id)) {
+    if (video) video.pause();
+    clearHoverPreview();
+    void (async () => {
+      const offlineSrc = await resolveOfflinePlaybackSource(canonical.id);
+      if (loadToken !== episodeLoadToken || state.currentEpisode?.id !== canonical.id) {
+        if (offlineSrc?.isObjectUrl) URL.revokeObjectURL(offlineSrc.url);
+        return;
+      }
+      if (offlineSrc && video) {
+        state.activeOfflineObjectUrl = offlineSrc.isObjectUrl ? offlineSrc.url : null;
+        video.src = offlineSrc.url;
+        video.load();
+        if (state.offlineMode) {
+          loadOfflineSubtitleTracks(offlineSrc.subtitles);
+        } else {
+          loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
+          resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
+        }
+      } else if (!state.offlineMode) {
+        attachNetworkSource();
+      } else {
+        onVideoError();
+      }
+    })();
+  } else {
+    attachNetworkSource();
   }
 
-  loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
-  resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
   if (isMovie) {
     hideSkipIntro();
   } else {
     refreshIntroUI();
   }
+  updateCurrentEpisodeOfflineUI();
   updatePlayerControlsUI();
   if (!isMovie) renderSeasonSidebar({ scrollToActive: true });
 }
@@ -249,13 +338,17 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
 export async function openShow(showId, opts = {}) {
   try {
     const encodedId = encodePath(showId);
-    const data = await api(`/api/shows/${encodedId}?autosync=1`);
+    const data = state.offlineMode
+      ? await buildOfflineShowData(showId)
+      : await api(`/api/shows/${encodedId}?autosync=1`);
     state.activeShow = data.show;
     setLinkedList(data.linked_list);
 
     const isMovie = isMovieMode();
     const { watchView, toggleShortcutsBtn } = getDom();
     watchView?.classList.toggle("movie-mode", isMovie);
+    watchView?.classList.toggle("offline-mode", state.offlineMode);
+    setHidden(["toggleIntroEditorBtn", "detectIntrosBtn"], state.offlineMode);
     resetSidebarFilters();
     setHidden(["shortcutsPanel"], true);
     toggleShortcutsBtn?.setAttribute("aria-expanded", "false");
@@ -269,16 +362,19 @@ export async function openShow(showId, opts = {}) {
       }
     }
 
-    if (data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
+    if (!state.offlineMode && data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
       showToast(`Folder updated: +${data.diff.added} / -${data.diff.removed} files`, "success");
     }
 
-    if (opts.advanceNextImmediately && !isMovie) {
+    if (!state.offlineMode && opts.advanceNextImmediately && !isMovie) {
       const nextData = await api(`/api/shows/${encodedId}/next`, { method: "POST", body: "{}" });
       setLinkedList(nextData.linked_list);
     }
 
-    const current = getEpisodeById(state.linkedList.current_id) || state.linkedList.episodes[0];
+    const current =
+      (opts.episodeId ? getEpisodeById(opts.episodeId) : null) ||
+      getEpisodeById(state.linkedList.current_id) ||
+      state.linkedList.episodes[0];
     if (!current) {
       showToast("No playable video files found in this folder.");
       if (!isMovie) renderSeasonSidebar();
@@ -290,7 +386,7 @@ export async function openShow(showId, opts = {}) {
 
     // Sync with any active server-side intro scan or start one for unscanned multi-episode shows
     const eps = state.linkedList.episodes || [];
-    if (!isMovie && eps.length >= 2) {
+    if (!state.offlineMode && !isMovie && eps.length >= 2) {
       syncIntroScanStatus(state.activeShow.id);
     }
   } catch (err) {
@@ -322,6 +418,9 @@ function snapshotProgressPayload(watched = null) {
 function fireBackgroundProgressSave(snapshot) {
   if (!snapshot) return null;
   state.lastSavedAt = Date.now();
+  if (state.offlineMode) {
+    return saveOfflineProgressLocal(snapshot.epId, snapshot.payload).catch(() => null);
+  }
   const body = JSON.stringify(snapshot.payload);
   if (navigator.sendBeacon) {
     const sent = navigator.sendBeacon(
@@ -344,6 +443,25 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
   if (!immediate && now - state.lastSavedAt < 4500) return;
 
   state.lastSavedAt = now;
+
+  if (state.offlineMode || isEpisodeOffline(snapshot.epId)) {
+    const updatedLocal = await saveOfflineProgressLocal(snapshot.epId, snapshot.payload).catch(
+      () => null
+    );
+    if (state.offlineMode) {
+      if (updatedLocal) {
+        updateEpisodeInState(updatedLocal);
+        const bar = getDom().episodeList?.querySelector(
+          `[data-ep-progress="${CSS.escape(String(updatedLocal.id))}"]`
+        );
+        if (bar) {
+          bar.style.width = `${updatedLocal.progress_percent}%`;
+          bar.classList.toggle("complete", Boolean(updatedLocal.watched));
+        }
+      }
+      return;
+    }
+  }
 
   if (useBeacon && navigator.sendBeacon) {
     navigator.sendBeacon(
@@ -378,6 +496,19 @@ async function stepEpisode(direction) {
   cancelAutoplayCountdown();
   await saveCurrentProgress({ immediate: true });
   const isNext = direction === "next";
+  if (state.offlineMode) {
+    const targetId = isNext ? state.currentEpisode?.next_id : state.currentEpisode?.prev_id;
+    const target = getEpisodeById(targetId);
+    if (!target) {
+      showToast(
+        isNext ? "You've reached the last episode of this show." : "Already at the first episode."
+      );
+      return;
+    }
+    if (state.linkedList) state.linkedList.current_id = target.id;
+    loadEpisode(target, { autoPlay: true });
+    return;
+  }
   try {
     const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/${direction}`, {
       method: "POST",
@@ -400,9 +531,12 @@ const goNextEpisode = () => stepEpisode("next");
 const goPrevEpisode = () => stepEpisode("prev");
 
 function teardownWatchView({ clearSrc = false } = {}) {
+  episodeLoadToken += 1;
   cancelAutoplayCountdown();
   clearControlsTimers();
   clearHoverPreview();
+  clearVideoSubtitles();
+  revokeActiveOfflineUrls();
   state.introScanToken += 1;
   state.introScanning = false;
   exitFullscreenSafe();
@@ -414,7 +548,7 @@ function teardownWatchView({ clearSrc = false } = {}) {
       video.load();
     }
   }
-  watchView?.classList.remove("movie-mode");
+  watchView?.classList.remove("movie-mode", "offline-mode");
   setView("library");
 }
 
@@ -599,6 +733,26 @@ function bindVideoEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") saveProgressBeacon();
   });
+}
+
+export function handleOfflineEpisodeButtonClick() {
+  const ep = state.currentEpisode;
+  if (!ep) return;
+  const status = getDownloadStatus(ep.id);
+  if (status?.state === "downloading" || status?.state === "queued") {
+    cancelOfflineDownload(ep.id);
+    showToast("Offline download canceled.");
+  } else if (status?.state === "saved") {
+    openOfflineModal();
+  } else {
+    saveEpisodeOffline(ep, state.activeShow);
+  }
+}
+
+export function handleDownloadFileButtonClick() {
+  const ep = state.currentEpisode;
+  if (!ep) return;
+  void triggerFileDownload(ep, { remux: false });
 }
 
 export function initPlayer(hooks = {}) {

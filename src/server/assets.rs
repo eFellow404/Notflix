@@ -34,6 +34,8 @@ fn static_mime_type(rel_path: &str) -> Option<&'static str> {
         Some("text/html; charset=utf-8")
     } else if ext.eq_ignore_ascii_case("svg") {
         Some("image/svg+xml")
+    } else if ext.eq_ignore_ascii_case("webmanifest") {
+        Some("application/manifest+json; charset=utf-8")
     } else if ext.eq_ignore_ascii_case("json") {
         Some("application/json; charset=utf-8")
     } else {
@@ -150,6 +152,46 @@ pub(super) async fn handle_index_get(State(state): State<AppState>) -> Response 
 
 pub(super) async fn handle_index_head(State(state): State<AppState>) -> Response {
     serve_static(&state, "index.html", true, false)
+}
+
+pub(super) async fn handle_sw_get(State(state): State<AppState>) -> Response {
+    let mut resp = serve_static(&state, "sw.js", false, false);
+    if resp.status().is_success() {
+        resp.headers_mut()
+            .insert("Service-Worker-Allowed", HeaderValue::from_static("/"));
+    }
+    resp
+}
+
+pub(super) async fn handle_sw_head(State(state): State<AppState>) -> Response {
+    let mut resp = serve_static(&state, "sw.js", true, false);
+    if resp.status().is_success() {
+        resp.headers_mut()
+            .insert("Service-Worker-Allowed", HeaderValue::from_static("/"));
+    }
+    resp
+}
+
+pub(super) async fn handle_manifest_get(State(state): State<AppState>) -> Response {
+    let mut resp = serve_static(&state, "manifest.json", false, false);
+    if resp.status().is_success() {
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+        );
+    }
+    resp
+}
+
+pub(super) async fn handle_manifest_head(State(state): State<AppState>) -> Response {
+    let mut resp = serve_static(&state, "manifest.json", true, false);
+    if resp.status().is_success() {
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+        );
+    }
+    resp
 }
 
 pub(super) async fn handle_static_get(

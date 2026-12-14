@@ -16,12 +16,12 @@ use crate::error::{NotflixError, Result};
 use crate::ffmpeg_bin::resolve_ffmpeg;
 use crate::linked_list::EpisodeNode;
 use crate::media::{
-    extract_preview_frame_jpeg, find_existing_episode_thumbnail,
+    content_disposition_attachment, extract_preview_frame_jpeg, find_existing_episode_thumbnail,
     find_or_generate_episode_thumbnail, generate_or_load_storyboard, guess_image_mime,
-    load_cached_storyboard, probe_audio_tracks, stream_remuxed_video, stream_video_file,
-    StoryboardMeta,
+    load_cached_storyboard, probe_audio_tracks, stream_remuxed_download, stream_remuxed_video,
+    stream_video_download, stream_video_file, StoryboardMeta,
 };
-use crate::storage::NotflixStore;
+use crate::storage::{NotflixStore, ShowRecord};
 use crate::subtitles::{discover_subtitles, load_subtitle_as_vtt};
 
 use super::auth::AuthScope;
@@ -53,6 +53,17 @@ pub(super) struct StreamQuery {
     remux: Option<u8>,
     start: Option<f64>,
     audio: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct DownloadQuery {
+    remux: Option<u8>,
+    audio: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SubtitleQuery {
+    download: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -313,24 +324,48 @@ pub(super) async fn handle_episode_subtitle(
     State(state): State<AppState>,
     AuthScope(scope): AuthScope,
     AxumPath((episode_id, sub_index)): AxumPath<(String, usize)>,
+    Query(query): Query<SubtitleQuery>,
 ) -> Result<Response> {
-    let vtt = state
+    let (vtt, attachment_name) = state
         .with_store(move |store| {
             let ep = require_episode_for(store, &episode_id, &scope)?;
             let tracks = discover_subtitles(Path::new(&ep.file_path));
             let track = tracks
                 .get(sub_index)
                 .ok_or_else(|| NotflixError::NotFound("Subtitle track not found".to_string()))?;
-            load_subtitle_as_vtt(track)
+            let stem = Path::new(&ep.file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("subtitles");
+            let lang = if track.lang.trim().is_empty() {
+                "und"
+            } else {
+                track.lang.trim()
+            };
+            let vtt = load_subtitle_as_vtt(track)?;
+            let attachment = if query.download == Some(1) {
+                Some(format!("{stem}.{lang}.vtt"))
+            } else {
+                None
+            };
+            Ok((vtt, attachment))
         })
         .await?;
 
-    Ok(binary_response(
+    let mut resp = binary_response(
         StatusCode::OK,
         "text/vtt; charset=utf-8",
         "no-store",
         vtt.into_bytes(),
-    ))
+    );
+    if let Some(name) = attachment_name {
+        resp.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            content_disposition_attachment(&name),
+        );
+    }
+    Ok(resp)
 }
 
 pub(super) async fn handle_episode_thumbnail(
@@ -552,4 +587,111 @@ pub(super) async fn handle_stream_head(
     };
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     stream_video_file(Path::new(&ep.file_path), range, true).await
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn build_download_filename(show: &ShowRecord, ep: &EpisodeNode, remux: bool) -> String {
+    let ext = if remux {
+        "mp4"
+    } else {
+        Path::new(&ep.file_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mp4")
+    };
+    let show_name = sanitize_filename_part(&show.name);
+    let base = if show.media_type == "movie" {
+        if show_name.is_empty() {
+            "movie".to_string()
+        } else {
+            show_name
+        }
+    } else {
+        let code = sanitize_filename_part(&ep.display_code());
+        let title = sanitize_filename_part(&ep.title);
+        let mut parts = Vec::new();
+        if !show_name.is_empty() {
+            parts.push(show_name);
+        }
+        if !code.is_empty() {
+            parts.push(code.clone());
+        }
+        if !title.is_empty() && !title.eq_ignore_ascii_case(&code) {
+            parts.push(title);
+        }
+        if parts.is_empty() {
+            "episode".to_string()
+        } else {
+            parts.join(" - ")
+        }
+    };
+    format!("{base}.{ext}")
+}
+
+pub(super) async fn handle_download_get(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(episode_id): AxumPath<String>,
+    Query(query): Query<DownloadQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let (ep, show) = match state
+        .with_store(move |store| {
+            store
+                .get_episode_for(&episode_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Episode not found".to_string()))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(e) => return e.into_response(),
+    };
+
+    let remux = query.remux == Some(1);
+    let filename = build_download_filename(&show, &ep, remux);
+    if remux {
+        return stream_remuxed_download(Path::new(&ep.file_path), query.audio, &filename).await;
+    }
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_video_download(Path::new(&ep.file_path), range, false, &filename).await
+}
+
+pub(super) async fn handle_download_head(
+    State(state): State<AppState>,
+    AuthScope(scope): AuthScope,
+    AxumPath(episode_id): AxumPath<String>,
+    Query(query): Query<DownloadQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let (ep, show) = match state
+        .with_store(move |store| {
+            store
+                .get_episode_for(&episode_id, &scope)?
+                .ok_or_else(|| NotflixError::NotFound("Episode not found".to_string()))
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(NotflixError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return e.into_response(),
+    };
+
+    let remux = query.remux == Some(1);
+    let filename = build_download_filename(&show, &ep, remux);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    stream_video_download(Path::new(&ep.file_path), range, true, &filename).await
 }

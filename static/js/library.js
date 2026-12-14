@@ -21,6 +21,7 @@ import {
   openDeleteModal,
   openRenameModal,
 } from "./library-modals.js";
+import { buildOfflineLibraryShows, getOfflineCount, getOfflineShowIds } from "./offline.js";
 
 export { closeOpenModal, isAnyModalOpen, openAddModal };
 
@@ -29,12 +30,24 @@ let callbacks = {
 };
 
 export async function loadLibrary() {
+  if (state.offlineMode) {
+    state.shows = await buildOfflineLibraryShows();
+    renderLibrary();
+    return;
+  }
   try {
     const data = await api("/api/shows");
     state.shows = data.shows || [];
     renderLibrary();
   } catch (err) {
     if (err.status === 401 && state.authEnabled) return;
+    if (!err.status && getOfflineCount() > 0) {
+      state.offlineMode = true;
+      state.shows = await buildOfflineLibraryShows();
+      renderLibrary();
+      showToast("Connection lost — switched to Offline Mode.");
+      return;
+    }
     showToast(`Failed to load library: ${err.message}`);
   }
 }
@@ -81,7 +94,13 @@ function progressTrack(pct, complete = false) {
 
 function createPosterArt(show, containerClass, attrs = {}, ...extraChildren) {
   let posterImg = null;
-  if (show.has_poster) {
+  if (show.offline_poster_url) {
+    posterImg = el("img", {
+      className: "show-poster-img",
+      src: show.offline_poster_url,
+      alt: "",
+    });
+  } else if (show.has_poster && !state.offlineMode) {
     posterImg = el("img", {
       className: "show-poster-img",
       src: `/api/shows/${encodePath(show.id)}/poster`,
@@ -155,8 +174,8 @@ function renderContinueStrip(allShows) {
   strip.replaceChildren(frag);
 }
 
-function buildShowCard(show) {
-  const canManage = show.can_manage !== false;
+function buildShowCard(show, offlineShowIds) {
+  const canManage = show.can_manage !== false && !state.offlineMode;
   const isPlayable = show.episode_count > 0;
 
   const privateBadge =
@@ -166,6 +185,24 @@ function buildShowCard(show) {
 
   const missingBadge = !show.folder_exists
     ? el("span", { className: "poster-badge-warn", title: "Folder missing on disk" }, "Missing")
+    : null;
+
+  const offlineBadge = offlineShowIds.has(show.id)
+    ? el("span", { className: "poster-badge-offline", title: "Saved for offline playback", "aria-label": "Available offline" }, "↓")
+    : null;
+
+  const moreBtn = canManage
+    ? el(
+        "button",
+        {
+          className: "poster-more-btn",
+          type: "button",
+          dataset: { showMore: show.id },
+          title: "Show options",
+          "aria-label": `Options for ${show.name}`,
+        },
+        "⋯"
+      )
     : null;
 
   const hoverActions = canManage
@@ -229,6 +266,8 @@ function buildShowCard(show) {
       {},
       privateBadge,
       missingBadge,
+      offlineBadge,
+      moreBtn,
       hoverActions,
       playOverlay
     ),
@@ -241,6 +280,7 @@ function renderShowsGrid() {
   const libraryNoResults = byId("libraryNoResults");
   if (!showsGrid || !libraryNoResults) return;
   const shows = getFilteredSortedShows();
+  const offlineShowIds = getOfflineShowIds();
 
   if (shows.length === 0) {
     showsGrid.replaceChildren();
@@ -250,7 +290,7 @@ function renderShowsGrid() {
   libraryNoResults.classList.add("hidden");
 
   const frag = document.createDocumentFragment();
-  for (const show of shows) frag.appendChild(buildShowCard(show));
+  for (const show of shows) frag.appendChild(buildShowCard(show, offlineShowIds));
   showsGrid.replaceChildren(frag);
 }
 
@@ -277,10 +317,17 @@ function syncMediaFilterBarUI(showBar = hasBothMediaTypes()) {
   }
 }
 
-function renderLibrary() {
+export function renderLibrary() {
+  byId("offlineModeBanner")?.classList.toggle("hidden", !state.offlineMode);
+  byId("openAddModalBtn")?.classList.toggle("hidden", state.offlineMode);
+  document.querySelector(".library-io-actions")?.classList.toggle("hidden", state.offlineMode);
+
   const allShows = state.shows;
   if (allShows.length === 0) {
-    clearLibraryView({ showEmpty: true });
+    clearLibraryView({ showEmpty: !state.offlineMode });
+    if (state.offlineMode) {
+      byId("offlineModeBanner")?.classList.remove("hidden");
+    }
     return;
   }
 
@@ -339,6 +386,18 @@ async function importWatchHistory(file) {
 }
 
 async function handleShowsGridClick(ev) {
+  const moreBtn = ev.target.closest("[data-show-more]");
+  if (moreBtn) {
+    ev.stopPropagation();
+    const card = moreBtn.closest(".show-card");
+    const wasOpen = card?.classList.contains("actions-open");
+    for (const openCard of document.querySelectorAll("#showsGrid .show-card.actions-open")) {
+      openCard.classList.remove("actions-open");
+    }
+    if (card && !wasOpen) card.classList.add("actions-open");
+    return;
+  }
+
   const renameBtn = ev.target.closest("[data-rename-show]");
   if (renameBtn) {
     ev.stopPropagation();
@@ -412,6 +471,12 @@ export function initLibrary(hooks = {}) {
   });
 
   onById("showsGrid", "click", handleShowsGridClick);
+  document.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-show-more]") || ev.target.closest(".poster-hover-actions")) return;
+    for (const openCard of document.querySelectorAll("#showsGrid .show-card.actions-open")) {
+      openCard.classList.remove("actions-open");
+    }
+  });
   onById("showsGrid", "keydown", (ev) => {
     if (ev.key !== "Enter" && ev.key !== " ") return;
     const card = ev.target.closest(".show-card[data-open-show]");

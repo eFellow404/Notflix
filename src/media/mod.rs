@@ -30,7 +30,8 @@ pub use probe::{
     is_browser_compatible_audio_codec, parse_ffprobe_audio_streams, probe_audio_tracks, AudioTrack,
 };
 pub use streaming::{
-    guess_video_mime, parse_range_header, stream_remuxed_video, stream_video_file,
+    content_disposition_attachment, guess_video_mime, parse_range_header, stream_remuxed_download,
+    stream_remuxed_video, stream_video_download, stream_video_file,
 };
 
 /// 256 KiB chunks for smooth seeking and low memory footprint.

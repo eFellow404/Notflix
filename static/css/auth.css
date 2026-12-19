@@ -1,0 +1,228 @@
+/* ---------- Auth Gate Overlay ---------- */
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+  background: radial-gradient(circle at top right, #1b2135 0%, #0b0d12 60%);
+  overflow-y: auto;
+}
+
+.auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  width: min(420px, 100%);
+  padding: 2rem 1.85rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+}
+
+.auth-subtitle { margin: -0.35rem 0 0; text-align: center; font-size: 0.88rem; }
+.auth-form { display: flex; flex-direction: column; gap: 0.85rem; }
+.auth-submit-btn { width: 100%; margin-top: 0.25rem; }
+
+.e2ee-badge {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem 0.7rem;
+  border-radius: var(--radius-pill);
+  background: var(--success-soft);
+  border: 1px solid rgba(34, 197, 94, 0.38);
+  color: var(--success-text);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-align: center;
+}
+
+.e2ee-warning-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.72rem 0.85rem;
+  background: var(--warning-soft);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: var(--radius-sm);
+  color: var(--warning-text);
+  font-size: 0.8rem;
+  line-height: 1.42;
+}
+
+.e2ee-warning-box code {
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 0.78rem;
+}
+
+.e2ee-ack-field {
+  align-items: flex-start;
+  color: var(--text);
+  font-size: 0.79rem;
+  line-height: 1.35;
+}
+
+.e2ee-ack-field input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 0.1rem;
+}
+
+.e2ee-options-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem 0.85rem;
+  background: rgba(34, 197, 94, 0.06);
+  border: 1px solid rgba(34, 197, 94, 0.26);
+  border-radius: var(--radius-sm);
+}
+
+.e2ee-options-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--success-text);
+}
+
+.e2ee-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem 0.85rem;
+}
+
+.e2ee-options-grid .checkbox-field {
+  align-items: flex-start;
+  font-size: 0.8rem;
+  line-height: 1.32;
+}
+
+.e2ee-options-grid .checkbox-field input[type="checkbox"] {
+  flex-shrink: 0;
+  margin-top: 0.12rem;
+}
+
+/* ---------- Account & Admin Modal ---------- */
+
+.account-pane { display: flex; flex-direction: column; gap: 0.9rem; }
+
+.account-summary-card,
+.account-section-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 0.9rem 1rem;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.account-section-card h3 { margin: 0; font-size: 0.95rem; }
+
+.account-summary-top,
+.admin-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.account-username { font-size: 1.05rem; }
+
+.account-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.account-form-actions { display: flex; justify-content: flex-end; }
+.account-signout-row { display: flex; justify-content: flex-end; gap: 0.55rem; flex-wrap: wrap; padding-top: 0.25rem; }
+
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.checkbox-field input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.admin-users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.admin-user-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.6rem 0.7rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+}
+
+.admin-user-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.admin-user-info { display: flex; flex-direction: column; gap: 0.16rem; min-width: 0; }
+.admin-user-name-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+.admin-user-actions { display: flex; align-items: center; gap: 0.35rem; flex-shrink: 0; }
+
+.admin-user-edit-row {
+  display: grid;
+  grid-template-columns: 110px 1fr 1fr auto;
+  gap: 0.45rem;
+  align-items: end;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.admin-user-edit-row.is-e2ee {
+  grid-template-columns: 120px 1fr auto;
+}
+
+.admin-inline-field { font-size: 0.74rem; gap: 0.25rem; }
+.admin-inline-field input,
+.admin-inline-field select { padding: 0.36rem 0.55rem; font-size: 0.8rem; }
+
+.admin-add-user-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.admin-add-user-title { font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+

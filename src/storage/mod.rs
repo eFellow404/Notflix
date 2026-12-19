@@ -6,6 +6,7 @@ mod schema;
 mod shows;
 mod uploads;
 mod users;
+mod vault;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,7 +21,14 @@ pub use history::{ExportEpisode, ExportShow, ImportSummary, WatchHistoryExport};
 pub use schema::{default_db_path, default_server_db_path, WATCHED_THRESHOLD};
 pub use shows::{validate_media_type, validate_visibility, RescanDiff, ShowRecord, ShowSummary};
 pub use uploads::UploadSessionRecord;
-pub use users::{validate_password, validate_username, UserRecord, UserRole, UserScope};
+pub use users::{
+    validate_auth_secret, validate_password, validate_username, UserCryptoBundle,
+    UserPublicKeyEntry, UserRecord, UserRole, UserScope, DEFAULT_KDF_PARAMS,
+};
+pub use vault::{
+    VaultBlobRecord, VaultItemKeyGrant, VaultItemKeyRecord, VaultItemPatch, VaultItemRecord,
+    VaultItemWithKey, VaultMissingRecipient, VaultUploadSessionRecord, VaultUserStateRecord,
+};
 
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 

@@ -1,6 +1,15 @@
 //! Shared fixtures and helpers for Notflix integration tests.
 #![allow(dead_code)]
 
+pub mod http;
+pub mod media;
+pub mod store;
+
+#[allow(unused_imports)]
+pub use media::*;
+#[allow(unused_imports)]
+pub use store::*;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -223,73 +232,5 @@ pub fn assert_is_executable(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
-    }
-}
-
-/// Tiny deterministic SplitMix64 PRNG so tests need no external `rand` crate.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    pub fn uniform(&mut self, low: f64, high: f64) -> f64 {
-        let unit = ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-        low + unit * (high - low)
-    }
-}
-
-pub fn rand_vec(rng: &mut Rng, dim: usize) -> Vec<f64> {
-    (0..dim).map(|_| rng.uniform(20.0, 235.0)).collect()
-}
-
-pub fn perturb_vec(rng: &mut Rng, vec: &[f64], noise: f64) -> Vec<f64> {
-    vec.iter()
-        .map(|&v| (v + rng.uniform(-noise, noise)).clamp(0.0, 255.0))
-        .collect()
-}
-
-pub fn make_episode_vectors(
-    rng: &mut Rng,
-    total_frames: usize,
-    dim: usize,
-    intro_template: Option<&[Vec<f64>]>,
-    intro_offset: usize,
-    noise: f64,
-) -> Vec<Vec<f64>> {
-    let mut frames: Vec<Vec<f64>> = (0..total_frames).map(|_| rand_vec(rng, dim)).collect();
-    if let Some(template) = intro_template {
-        for (idx, base) in template.iter().enumerate() {
-            let pos = intro_offset + idx;
-            if pos < total_frames {
-                frames[pos] = if noise > 0.0 {
-                    perturb_vec(rng, base, noise)
-                } else {
-                    base.clone()
-                };
-            }
-        }
-    }
-    frames
-}
-
-/// Create `dir` (and any intermediate subdirectories) populated with dummy video files.
-pub fn create_show_folder(dir: &Path, files: &[&str]) {
-    fs::create_dir_all(dir).expect("create show folder");
-    for rel in files {
-        let path = dir.join(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create show subfolder");
-        }
-        fs::write(&path, b"video").expect("write dummy video file");
     }
 }

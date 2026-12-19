@@ -190,6 +190,17 @@ pub async fn stream_video_download(
     stream_video_file_inner(file_path, range_header, head_only, Some(download_filename)).await
 }
 
+fn range_not_satisfiable_response(file_size: u64) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    let headers = resp.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
+        headers.insert(header::CONTENT_RANGE, val);
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    resp
+}
+
 async fn stream_video_file_inner(
     file_path: &Path,
     range_header: Option<&str>,
@@ -207,16 +218,7 @@ async fn stream_video_file_inner(
     let byte_range = match range_header {
         Some(hdr) if !hdr.is_empty() => match parse_range_header(hdr, file_size) {
             Ok(range) => range,
-            Err(_) => {
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                let headers = resp.headers_mut();
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
-                    headers.insert(header::CONTENT_RANGE, val);
-                }
-                headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-                return resp;
-            }
+            Err(_) => return range_not_satisfiable_response(file_size),
         },
         _ => None,
     };

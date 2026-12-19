@@ -10,6 +10,8 @@ export const ICONS = {
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 
+export const MEDIA_CACHE_NAME = "notflix-offline-media-v1";
+
 const POSTER_GRADIENTS = [
   "linear-gradient(155deg, #2d1419 0%, #160c10 100%)",
   "linear-gradient(155deg, #162238 0%, #0d1320 100%)",
@@ -308,4 +310,34 @@ export function folderBasename(pathStr) {
   const cleaned = String(pathStr || "").replace(/[\\/]+$/, "");
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || "";
+}
+
+export function computeProgressPercent(pos, dur, watched) {
+  if (watched) return 100;
+  const p = Number(pos) || 0;
+  const d = Number(dur) || 0;
+  if (d <= 0 || p <= 0) return 0;
+  return Math.round(Math.max(0, Math.min(100, (p / d) * 100)) * 10) / 10;
+}
+
+export function triggerBrowserDownload(href, filename = "") {
+  const link = el("a", { href, download: filename || true });
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+export function createProgressTrack(pct, opts = {}) {
+  const options = typeof opts === "boolean" ? { complete: opts } : opts || {};
+  const width = Math.max(0, Math.min(100, Number(pct) || 0));
+  const fillAttrs = {
+    className: options.complete ? "progress-fill complete" : "progress-fill",
+    style: { width: `${width}%` },
+  };
+  if (options.dataset) fillAttrs.dataset = options.dataset;
+  return el(
+    "div",
+    { className: options.className ? `progress-track ${options.className}` : "progress-track" },
+    el("div", fillAttrs)
+  );
 }

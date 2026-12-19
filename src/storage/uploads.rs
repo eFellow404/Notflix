@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::util::utc_now;
 
-use super::schema::is_rfc3339_expired;
+use super::schema::delete_stale_timestamped_rows;
 use super::NotflixStore;
 
 /// Persisted chunked/resumable upload session metadata.
@@ -85,7 +85,26 @@ pub(super) fn compute_user_storage_bytes(conn: &Connection, user_id: &str) -> Re
         )?
         .query_row(params![user_id], |row| row.get(0))?;
 
-    Ok((ep_bytes.max(0) as u64).saturating_add(upload_bytes.max(0) as u64))
+    let vault_blob_bytes: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(cipher_size), 0)
+             FROM vault_blobs
+             WHERE owner_user_id = ?1",
+        )?
+        .query_row(params![user_id], |row| row.get(0))?;
+
+    let vault_upload_bytes: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(total_cipher_bytes), 0)
+             FROM vault_upload_sessions
+             WHERE user_id = ?1",
+        )?
+        .query_row(params![user_id], |row| row.get(0))?;
+
+    Ok((ep_bytes.max(0) as u64)
+        .saturating_add(upload_bytes.max(0) as u64)
+        .saturating_add(vault_blob_bytes.max(0) as u64)
+        .saturating_add(vault_upload_bytes.max(0) as u64))
 }
 
 pub(super) fn compute_all_users_storage_bytes(conn: &Connection) -> Result<HashMap<String, u64>> {
@@ -103,6 +122,20 @@ pub(super) fn compute_all_users_storage_bytes(conn: &Connection) -> Result<HashM
         conn,
         "SELECT user_id, COALESCE(SUM(total_bytes), 0)
          FROM upload_sessions
+         GROUP BY user_id",
+        &mut totals,
+    )?;
+    add_grouped_bytes(
+        conn,
+        "SELECT owner_user_id, COALESCE(SUM(cipher_size), 0)
+         FROM vault_blobs
+         GROUP BY owner_user_id",
+        &mut totals,
+    )?;
+    add_grouped_bytes(
+        conn,
+        "SELECT user_id, COALESCE(SUM(total_cipher_bytes), 0)
+         FROM vault_upload_sessions
          GROUP BY user_id",
         &mut totals,
     )?;
@@ -205,33 +238,12 @@ impl NotflixStore {
     pub fn cleanup_stale_upload_sessions(&self, max_age_secs: i64) -> Result<Vec<String>> {
         let cutoff = Utc::now() - Duration::seconds(max_age_secs.max(0));
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-
-        let stale: Vec<(String, String)> = tx
-            .prepare_cached("SELECT id, part_path, updated_at FROM upload_sessions")?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .filter_map(|row| match row {
-                Ok((id, part_path, updated_at)) if is_rfc3339_expired(&updated_at, cutoff) => {
-                    Some(Ok((id, part_path)))
-                }
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        if !stale.is_empty() {
-            let mut del = tx.prepare_cached("DELETE FROM upload_sessions WHERE id = ?1")?;
-            for (id, _) in &stale {
-                del.execute(params![id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(stale.into_iter().map(|(_, path)| path).collect())
+        let (_, paths) = delete_stale_timestamped_rows(
+            &mut conn,
+            "SELECT id, updated_at, part_path FROM upload_sessions",
+            "DELETE FROM upload_sessions WHERE id = ?1",
+            cutoff,
+        )?;
+        Ok(paths)
     }
 }

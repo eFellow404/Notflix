@@ -12,9 +12,16 @@ export const state = {
 
   // Server auth & user state (when auth_enabled === true)
   authEnabled: false,
+  e2eeEnabled: false,
+  vaultUnlocked: false,
+  cryptoBundle: null,
   needsSetup: false,
   signupEnabled: false,
   currentUser: null,
+  vaultItemsById: new Map(),
+  vaultPosterUrls: new Map(),
+  vaultThumbUrls: new Map(),
+  vaultStateByItem: new Map(),
 
   // Season-based episode browser state
   episodeGroups: [],

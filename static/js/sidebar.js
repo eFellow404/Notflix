@@ -1,22 +1,11 @@
-import {
-  api,
-  byId,
-  el,
-  encodePath,
-  formatTime,
-  onById,
-  showToast,
-  withButtonBusy,
-} from "./utils.js";
+// Watch-view episode & season sidebar rendering facade.
+
+import { byId, createProgressTrack, el, encodePath, formatTime } from "./utils.js";
 import { compactEpisodeBadge, findGroupKeyForEpisode } from "./seasons.js";
 import { getEpisodeById, setLinkedList, state } from "./state.js";
-import {
-  cancelOfflineDownload,
-  getDownloadStatus,
-  openOfflineModal,
-  saveEpisodeOffline,
-  saveSeasonOffline,
-} from "./offline.js";
+import { getDownloadStatus } from "./offline.js";
+import { ensureVaultThumbUrl } from "./vault-api.js";
+import { bindSidebarActions } from "./sidebar-actions.js";
 
 let callbacks = {
   onBeforeEpisodeSwitch: async () => {},
@@ -159,6 +148,27 @@ function formatEpisodeMetaTime(ep) {
 
 function createEpisodeThumbnail(ep) {
   if (state.offlineMode) return null;
+  if (state.e2eeEnabled) {
+    if (!ep.thumb_blob_id) return null;
+    const img = el("img", { className: "ep-thumb", alt: "" });
+    const cached = state.vaultThumbUrls.get(ep.thumb_blob_id);
+    if (cached) {
+      img.src = cached;
+      img.classList.add("loaded");
+      return img;
+    }
+    const itemId = state.activeShow?.id;
+    void ensureVaultThumbUrl(itemId, ep.thumb_blob_id).then((url) => {
+      if (!url || !img.isConnected) {
+        if (!url) img.remove();
+        return;
+      }
+      img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
+      img.addEventListener("error", () => img.remove(), { once: true });
+      img.src = url;
+    });
+    return img;
+  }
   const img = el("img", {
     className: "ep-thumb",
     loading: "lazy",
@@ -207,6 +217,104 @@ export function refreshSidebarOfflineButtons() {
   }
 }
 
+function buildEpisodeRow(ep, { activeId, groupKind, isSearching, allowReorder, localIdx, visibleEps }) {
+  const isActive = ep.id === activeId;
+  const code = compactEpisodeBadge(ep, groupKind, isSearching);
+  const metaTime = formatEpisodeMetaTime(ep);
+  const extraContext =
+    ep.is_extra && ep.season !== null && ep.season !== undefined
+      ? el("span", null, `S${String(ep.season).padStart(2, "0")}`)
+      : null;
+  const metaRow =
+    metaTime || extraContext
+      ? el("div", { className: "ep-row-meta" }, metaTime ? el("span", null, metaTime) : null, extraContext)
+      : null;
+  const showProgress = isActive || (ep.progress_percent > 0 && ep.progress_percent < 100);
+
+  let offlineBtn = null;
+  if (!allowReorder && !state.offlineMode) {
+    offlineBtn = el("button", {
+      className: "ep-offline-btn",
+      type: "button",
+      dataset: { offlineEp: ep.id },
+    });
+    applyOfflineBtnState(offlineBtn, ep.id);
+  }
+
+  const rightControls = allowReorder
+    ? el(
+        "div",
+        { className: "ep-row-actions" },
+        el(
+          "button",
+          {
+            className: "reorder-btn",
+            type: "button",
+            title: "Move earlier",
+            disabled: localIdx === 0,
+            dataset: {
+              moveEp: ep.id,
+              targetIdx: localIdx > 0 ? visibleEps[localIdx - 1].index : ep.index,
+            },
+          },
+          "↑"
+        ),
+        el(
+          "button",
+          {
+            className: "reorder-btn",
+            type: "button",
+            title: "Move later",
+            disabled: localIdx === visibleEps.length - 1,
+            dataset: {
+              moveEp: ep.id,
+              targetIdx:
+                localIdx < visibleEps.length - 1 ? visibleEps[localIdx + 1].index : ep.index,
+            },
+          },
+          "↓"
+        )
+      )
+    : offlineBtn
+      ? el("div", { className: "ep-row-actions" }, offlineBtn)
+      : null;
+
+  const cardClasses = ["ep-row-card"];
+  if (isActive) cardClasses.push("active");
+  if (ep.watched) cardClasses.push("watched");
+
+  return el(
+    "div",
+    {
+      className: cardClasses.join(" "),
+      dataset: { selectEp: ep.id },
+    },
+    el(
+      "div",
+      { className: "ep-row-main" },
+      createEpisodeThumbnail(ep),
+      el(
+        "span",
+        { className: ep.is_extra ? "ep-code-pill extra" : "ep-code-pill" },
+        `${isActive ? "▶ " : ""}${code}`
+      ),
+      el(
+        "div",
+        { className: "ep-row-body" },
+        el("div", { className: "ep-row-title" }, ep.title),
+        metaRow
+      ),
+      rightControls
+    ),
+    showProgress
+      ? createProgressTrack(ep.progress_percent, {
+          complete: Boolean(ep.watched),
+          dataset: { epProgress: ep.id },
+        })
+      : null
+  );
+}
+
 function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive = false } = {}) {
   const allEps = state.linkedList?.episodes || [];
   const query = state.episodeQuery.trim().toLowerCase();
@@ -216,8 +324,8 @@ function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive 
         `${ep.display_code} ${ep.title} ${ep.filename}`.toLowerCase().includes(query)
       )
     : activeGroup
-    ? activeGroup.episodes
-    : allEps;
+      ? activeGroup.episodes
+      : allEps;
 
   const episodeList = byId("episodeList");
   if (!episodeList) return;
@@ -230,121 +338,19 @@ function renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive 
 
   const allowReorder = state.reorderMode && !isSearching && visibleEps.length > 1;
   const showDiscDividers = Boolean(activeGroup?.showDiscDividers && !isSearching);
+  const groupKind = activeGroup?.kind || "flat";
   let lastDisc = null;
 
   const frag = document.createDocumentFragment();
   for (let localIdx = 0; localIdx < visibleEps.length; localIdx++) {
     const ep = visibleEps[localIdx];
-    const isActive = ep.id === activeId;
-    const code = compactEpisodeBadge(ep, activeGroup?.kind || "flat", isSearching);
-
     if (showDiscDividers && ep.disc !== null && ep.disc !== undefined && ep.disc !== lastDisc) {
       lastDisc = ep.disc;
       frag.appendChild(el("div", { className: "disc-divider" }, `Disc ${ep.disc}`));
     }
-
-    const metaTime = formatEpisodeMetaTime(ep);
-    const extraContext =
-      ep.is_extra && ep.season !== null && ep.season !== undefined
-        ? el("span", null, `S${String(ep.season).padStart(2, "0")}`)
-        : null;
-
-    const metaRow =
-      metaTime || extraContext
-        ? el("div", { className: "ep-row-meta" }, metaTime ? el("span", null, metaTime) : null, extraContext)
-        : null;
-
-    const showProgress = isActive || (ep.progress_percent > 0 && ep.progress_percent < 100);
-
-    let offlineBtn = null;
-    if (!allowReorder && !state.offlineMode) {
-      offlineBtn = el("button", {
-        className: "ep-offline-btn",
-        type: "button",
-        dataset: { offlineEp: ep.id },
-      });
-      applyOfflineBtnState(offlineBtn, ep.id);
-    }
-
-    const rightControls = allowReorder
-      ? el(
-          "div",
-          { className: "ep-row-actions" },
-          el(
-            "button",
-            {
-              className: "reorder-btn",
-              type: "button",
-              title: "Move earlier",
-              disabled: localIdx === 0,
-              dataset: {
-                moveEp: ep.id,
-                targetIdx: localIdx > 0 ? visibleEps[localIdx - 1].index : ep.index,
-              },
-            },
-            "↑"
-          ),
-          el(
-            "button",
-            {
-              className: "reorder-btn",
-              type: "button",
-              title: "Move later",
-              disabled: localIdx === visibleEps.length - 1,
-              dataset: {
-                moveEp: ep.id,
-                targetIdx:
-                  localIdx < visibleEps.length - 1 ? visibleEps[localIdx + 1].index : ep.index,
-              },
-            },
-            "↓"
-          )
-        )
-      : offlineBtn
-      ? el("div", { className: "ep-row-actions" }, offlineBtn)
-      : null;
-
-    const cardClasses = ["ep-row-card"];
-    if (isActive) cardClasses.push("active");
-    if (ep.watched) cardClasses.push("watched");
-
-    const card = el(
-      "div",
-      {
-        className: cardClasses.join(" "),
-        dataset: { selectEp: ep.id },
-      },
-      el(
-        "div",
-        { className: "ep-row-main" },
-        createEpisodeThumbnail(ep),
-        el(
-          "span",
-          { className: ep.is_extra ? "ep-code-pill extra" : "ep-code-pill" },
-          `${isActive ? "▶ " : ""}${code}`
-        ),
-        el(
-          "div",
-          { className: "ep-row-body" },
-          el("div", { className: "ep-row-title" }, ep.title),
-          metaRow
-        ),
-        rightControls
-      ),
-      showProgress
-        ? el(
-            "div",
-            { className: "progress-track" },
-            el("div", {
-              className: ep.watched ? "progress-fill complete" : "progress-fill",
-              dataset: { epProgress: ep.id },
-              style: { width: `${ep.progress_percent}%` },
-            })
-          )
-        : null
+    frag.appendChild(
+      buildEpisodeRow(ep, { activeId, groupKind, isSearching, allowReorder, localIdx, visibleEps })
     );
-
-    frag.appendChild(card);
   }
 
   episodeList.replaceChildren(frag);
@@ -379,7 +385,7 @@ export function renderSeasonSidebar({ scrollToActive = false } = {}) {
 
   const canManage = state.activeShow.can_manage !== false && !state.offlineMode;
   byId("downloadSeasonBtn")?.classList.toggle("hidden", state.offlineMode);
-  byId("rescanShowBtn")?.classList.toggle("hidden", !canManage);
+  byId("rescanShowBtn")?.classList.toggle("hidden", !canManage || state.e2eeEnabled);
   const toggleReorderBtn = byId("toggleReorderBtn");
   toggleReorderBtn?.classList.toggle("hidden", !canManage);
   if (!canManage) state.reorderMode = false;
@@ -404,169 +410,20 @@ export function renderSeasonSidebar({ scrollToActive = false } = {}) {
   renderEpisodeList(activeGroup, activeId, isSearching, { scrollToActive });
 }
 
-function applyRescanResult(res) {
-  state.activeShow = res.show;
-  syncLinkedListState(res.linked_list, {
-    currentId: res.linked_list?.current_id,
-    notifyLinks: true,
-  });
-  renderSeasonSidebar();
-}
-
 export function initSidebar(hooks = {}) {
   callbacks = { ...callbacks, ...hooks };
-
-  onById("seasonTabs", "click", (ev) => {
-    const btn = ev.target.closest("[data-season-key]");
-    if (!btn) return;
-    state.activeGroupKey = btn.dataset.seasonKey;
-    renderSeasonSidebar();
-  });
-
-  onById("episodeList", "click", async (ev) => {
-    const offlineBtn = ev.target.closest("[data-offline-ep]");
-    if (offlineBtn) {
-      ev.stopPropagation();
-      const epId = offlineBtn.dataset.offlineEp;
-      const status = getDownloadStatus(epId);
-      if (status?.state === "downloading" || status?.state === "queued") {
-        cancelOfflineDownload(epId);
-        showToast("Offline download canceled.");
-      } else if (status?.state === "saved") {
-        openOfflineModal();
-      } else {
-        const ep = getEpisodeById(epId);
-        if (ep) saveEpisodeOffline(ep, state.activeShow);
-      }
-      return;
-    }
-
-    const moveBtn = ev.target.closest("[data-move-ep]");
-    if (moveBtn) {
-      ev.stopPropagation();
-      if (moveBtn.disabled) return;
-      const epId = moveBtn.dataset.moveEp;
-      const targetIdx = Number(moveBtn.dataset.targetIdx);
-      try {
-        const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/reorder`, {
-          method: "POST",
-          body: JSON.stringify({ episode_id: epId, target_index: targetIdx }),
-        });
-        state.activeShow.manual_order = true;
-        syncLinkedListState(res.linked_list, { notifyLinks: true });
-        renderSeasonSidebar();
-      } catch (err) {
-        showToast(`Reorder failed: ${err.message}`);
-      }
-      return;
-    }
-
-    const card = ev.target.closest("[data-select-ep]");
-    if (!card) return;
-    const epId = card.dataset.selectEp;
-    if (state.currentEpisode && state.currentEpisode.id === epId) return;
-    await callbacks.onBeforeEpisodeSwitch();
-    if (state.offlineMode) {
-      if (state.linkedList) state.linkedList.current_id = epId;
-      const ep = getEpisodeById(epId);
-      if (ep) callbacks.onEpisodeSelected(ep);
-      return;
-    }
-    try {
-      const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/select`, {
-        method: "POST",
-        body: JSON.stringify({ episode_id: epId }),
-      });
-      setLinkedList(res.linked_list);
-      callbacks.onEpisodeSelected(res.episode);
-    } catch (err) {
-      showToast(`Failed to switch episode: ${err.message}`);
-    }
-  });
-
-  const seasonSelect = onById("seasonSelect", "change", () => {
-    state.activeGroupKey = seasonSelect.value;
-    renderSeasonSidebar();
-  });
-
-  onById("prevSeasonBtn", "click", () => {
-    const idx = state.episodeGroups.findIndex((g) => g.key === state.activeGroupKey);
-    if (idx > 0) {
-      state.activeGroupKey = state.episodeGroups[idx - 1].key;
-      renderSeasonSidebar();
-    }
-  });
-
-  onById("nextSeasonBtn", "click", () => {
-    const idx = state.episodeGroups.findIndex((g) => g.key === state.activeGroupKey);
-    if (idx >= 0 && idx < state.episodeGroups.length - 1) {
-      state.activeGroupKey = state.episodeGroups[idx + 1].key;
-      renderSeasonSidebar();
-    }
-  });
-
-  onById("jumpToCurrentBtn", "click", () => {
-    if (!state.currentEpisode) return;
-    state.activeGroupKey = findGroupKeyForEpisode(state.episodeGroups, state.currentEpisode.id);
-    renderSeasonSidebar({ scrollToActive: true });
-  });
-
-  const episodeSearchInput = onById("episodeSearchInput", "input", () => {
-    state.episodeQuery = episodeSearchInput.value;
-    clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = setTimeout(() => {
-      searchDebounceTimer = null;
-      renderFilteredEpisodeList();
-    }, 80);
-  });
-
-  onById("downloadSeasonBtn", "click", () => {
-    if (!state.activeShow || !state.linkedList) return;
-    const groups = state.episodeGroups || [];
-    const activeGroup = groups.find((g) => g.key === state.activeGroupKey) || groups[0] || null;
-    const eps = activeGroup ? activeGroup.episodes : state.linkedList.episodes || [];
-    saveSeasonOffline(eps, state.activeShow);
-  });
-
-  onById("toggleReorderBtn", "click", () => {
-    state.reorderMode = !state.reorderMode;
-    renderSeasonSidebar();
-  });
-
-  onById("doneReorderBtn", "click", () => {
-    state.reorderMode = false;
-    renderSeasonSidebar();
-  });
-
-  const rescanShowBtn = onById("rescanShowBtn", "click", async () => {
-    if (!state.activeShow) return;
-    await withButtonBusy(rescanShowBtn, "Scanning…", async () => {
-      try {
-        const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/rescan`, {
-          method: "POST",
-          body: JSON.stringify({ reset_order: false }),
-        });
-        applyRescanResult(res);
-        showToast(`Rescanned: +${res.diff.added} added, -${res.diff.removed} removed`, "success");
-      } catch (err) {
-        showToast(`Rescan failed: ${err.message}`);
-      }
-    });
-  });
-
-  const resetSmartSortBtn = onById("resetSmartSortBtn", "click", async () => {
-    if (!state.activeShow) return;
-    await withButtonBusy(resetSmartSortBtn, "Resetting…", async () => {
-      try {
-        const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/rescan`, {
-          method: "POST",
-          body: JSON.stringify({ reset_order: true }),
-        });
-        applyRescanResult(res);
-        showToast("Restored automatic episode order", "success");
-      } catch (err) {
-        showToast(`Reset failed: ${err.message}`);
-      }
-    });
+  bindSidebarActions({
+    renderSeasonSidebar,
+    renderFilteredEpisodeList,
+    syncLinkedListState,
+    onBeforeEpisodeSwitch: () => callbacks.onBeforeEpisodeSwitch(),
+    onEpisodeSelected: (ep) => callbacks.onEpisodeSelected(ep),
+    scheduleSearchRender: () => {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = setTimeout(() => {
+        searchDebounceTimer = null;
+        renderFilteredEpisodeList();
+      }, 80);
+    },
   });
 }

@@ -11,32 +11,20 @@
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/static/icon.svg" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/css/tokens.css" />
+  <link rel="stylesheet" href="/static/css/base.css" />
+  <link rel="stylesheet" href="/static/css/library.css" />
+  <link rel="stylesheet" href="/static/css/player.css" />
+  <link rel="stylesheet" href="/static/css/sidebar.css" />
+  <link rel="stylesheet" href="/static/css/modals.css" />
+  <link rel="stylesheet" href="/static/css/auth.css" />
+  <link rel="stylesheet" href="/static/css/mobile.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
       <button id="brandBtn" class="brand" type="button" title="Back to Library">
-        <svg class="brand-logo" width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="nfFrameTop" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#23293d" />
-              <stop offset="100%" stop-color="#111521" />
-            </linearGradient>
-            <linearGradient id="nfAccentTop" x1="4" y1="5" x2="28" y2="27" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#ff6b4a" />
-              <stop offset="100%" stop-color="#f59e0b" />
-            </linearGradient>
-          </defs>
-          <rect x="2" y="4" width="28" height="24" rx="6.5" fill="url(#nfFrameTop)" stroke="url(#nfAccentTop)" stroke-width="1.6" />
-          <rect x="6.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="14.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="22.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="6.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="14.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="22.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <path d="M13.2 11.4C13.2 10.65 14.02 10.18 14.66 10.57L21.9 14.97C22.52 15.35 22.52 16.25 21.9 16.63L14.66 21.03C14.02 21.42 13.2 20.95 13.2 20.2V11.4Z" fill="url(#nfAccentTop)" />
-        </svg>
+        <img class="brand-logo" src="/static/icon.svg" width="30" height="30" alt="" aria-hidden="true" />
         <span class="brand-text">NOTFLIX</span>
       </button>
     </div>
@@ -61,6 +49,14 @@
           <span>Showing your saved offline downloads</span>
         </div>
         <button id="offlineReconnectBtn" class="btn btn-secondary btn-xs" type="button">Reconnect</button>
+      </div>
+
+      <div id="syncKeysBanner" class="sync-keys-banner hidden">
+        <div class="sync-keys-banner-text">
+          <span class="pill pill-accent">E2EE Keys</span>
+          <span>New server members need access keys for shared items</span>
+        </div>
+        <button id="syncSharedKeysBtn" class="btn btn-secondary btn-xs" type="button">Sync Shared Keys</button>
       </div>
 
       <section id="continueSection" class="continue-section hidden" aria-label="Continue Watching">
@@ -260,16 +256,16 @@
               <span id="introEditorError" class="inline-error hidden"></span>
             </div>
             <div class="intro-editor-fields">
-              <label class="intro-field">
-                <span>Start</span>
+              <div class="intro-field">
+                <label for="introStartInput">Start</label>
                 <input id="introStartInput" type="text" placeholder="0:00" />
                 <button id="markIntroStartBtn" class="btn btn-ghost btn-xs" type="button" title="Use current video time">Now</button>
-              </label>
-              <label class="intro-field">
-                <span>End</span>
+              </div>
+              <div class="intro-field">
+                <label for="introEndInput">End</label>
                 <input id="introEndInput" type="text" placeholder="1:30" />
                 <button id="markIntroEndBtn" class="btn btn-ghost btn-xs" type="button" title="Use current video time">Now</button>
-              </label>
+              </div>
               <div class="intro-editor-btns">
                 <button id="testIntroBtn" class="btn btn-secondary btn-xs" type="button" title="Jump 3 seconds before intro start to test Skip Intro">▶ Test</button>
                 <button id="saveIntroBtn" class="btn btn-primary btn-xs" type="button">Save</button>
@@ -358,13 +354,13 @@
           <input id="showNameInput" type="text" placeholder="Defaults to selected folder name" />
         </label>
 
-        <label class="field">
-          <span>Folder Path</span>
+        <div class="field">
+          <label for="folderPathInput">Folder Path</label>
           <div class="path-input-row">
             <input id="folderPathInput" type="text" placeholder="/path/to/TV Show Folder" />
             <button id="browseGoBtn" class="btn btn-secondary btn-sm" type="button">Open</button>
           </div>
-        </label>
+        </div>
 
         <div class="browser-box">
           <div class="browser-toolbar">
@@ -504,6 +500,28 @@
             <div id="uploadQuotaWarning" class="form-warn hidden"></div>
             <div id="uploadFileList" class="upload-file-list"></div>
           </div>
+
+          <div id="e2eeUploadOptions" class="e2ee-options-box hidden">
+            <div class="e2ee-options-title">🔒 Encrypt &amp; Process in Browser</div>
+            <div class="e2ee-options-grid">
+              <label class="checkbox-field">
+                <input id="e2eeDetectIntrosToggle" type="checkbox" checked />
+                <span>Detect intros &amp; outros in browser before encrypting</span>
+              </label>
+              <label class="checkbox-field">
+                <input id="e2eeStoryboardsToggle" type="checkbox" checked />
+                <span>Generate hover storyboard sprites</span>
+              </label>
+              <label class="checkbox-field">
+                <input id="e2eeFetchPosterToggle" type="checkbox" checked />
+                <span>Fetch cover art in browser (TVMaze)</span>
+              </label>
+              <label class="checkbox-field">
+                <input id="e2eeRemuxToggle" type="checkbox" checked />
+                <span>Remux incompatible audio (AC3/DTS) to AAC in browser via ffmpeg.wasm</span>
+              </label>
+            </div>
+          </div>
         </div>
 
         <div id="uploadProgressBox" class="upload-progress-box hidden">
@@ -579,6 +597,7 @@
           </form>
 
           <div class="account-signout-row">
+            <button id="lockVaultBtn" class="btn btn-secondary btn-sm hidden" type="button">Lock Vault</button>
             <button id="signOutBtn" class="btn btn-danger btn-sm" type="button">Sign Out</button>
           </div>
         </div>
@@ -658,29 +677,14 @@
   <div id="authGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Authentication">
     <div class="auth-card">
       <div class="auth-brand">
-        <svg class="brand-logo" width="34" height="34" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="nfFrameAuth" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#23293d" />
-              <stop offset="100%" stop-color="#111521" />
-            </linearGradient>
-            <linearGradient id="nfAccentAuth" x1="4" y1="5" x2="28" y2="27" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#ff6b4a" />
-              <stop offset="100%" stop-color="#f59e0b" />
-            </linearGradient>
-          </defs>
-          <rect x="2" y="4" width="28" height="24" rx="6.5" fill="url(#nfFrameAuth)" stroke="url(#nfAccentAuth)" stroke-width="1.6" />
-          <rect x="6.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="14.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="22.5" y="7" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="6.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="14.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <rect x="22.5" y="23.4" width="3" height="1.6" rx="0.8" fill="rgba(255,255,255,0.28)" />
-          <path d="M13.2 11.4C13.2 10.65 14.02 10.18 14.66 10.57L21.9 14.97C22.52 15.35 22.52 16.25 21.9 16.63L14.66 21.03C14.02 21.42 13.2 20.95 13.2 20.2V11.4Z" fill="url(#nfAccentAuth)" />
-        </svg>
+        <img class="brand-logo" src="/static/icon.svg" width="34" height="34" alt="" aria-hidden="true" />
         <span class="brand-text">NOTFLIX</span>
       </div>
       <p id="authSubtitle" class="auth-subtitle muted">Sign in to access your media library.</p>
+      <div id="authE2eeBadge" class="e2ee-badge hidden">🔒 Post-Quantum E2EE · ML-KEM-1024 + AES-256-GCM</div>
+      <div id="httpsRequiredBanner" class="e2ee-warning-box hidden" role="alert">
+        <strong>Secure context required.</strong> Post-quantum end-to-end encryption needs WebCrypto, which browsers only enable over HTTPS or <code>localhost</code>. Open this server via HTTPS to continue.
+      </div>
 
       <div id="authTabs" class="modal-tabs hidden" role="tablist" aria-label="Authentication mode">
         <button id="authTabLogin" class="modal-tab active" type="button" role="tab" aria-selected="true">Sign In</button>
@@ -707,6 +711,13 @@
           <span>Server Invite Passcode</span>
           <input id="setupPasscodeInput" type="text" autocomplete="off" placeholder="Shared invite code for authorized users" />
         </label>
+        <div id="setupZeroRecoveryBox" class="e2ee-warning-box hidden">
+          <strong>Zero-knowledge encryption:</strong> Your password never leaves this device. If you forget it, your encrypted media and keys cannot be recovered by anyone—including the server admin.
+          <label class="checkbox-field e2ee-ack-field">
+            <input id="setupZeroRecoveryAck" type="checkbox" />
+            <span>I understand there is no password reset or recovery.</span>
+          </label>
+        </div>
         <button id="setupSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Admin Account</button>
       </form>
 
@@ -741,7 +752,35 @@
           <span>Server Invite Passcode</span>
           <input id="registerPasscodeInput" type="text" autocomplete="off" placeholder="Ask your server admin" required />
         </label>
+        <div id="registerZeroRecoveryBox" class="e2ee-warning-box hidden">
+          <strong>Zero-knowledge encryption:</strong> Your password never leaves this device. If you forget it, your encrypted media and keys cannot be recovered by anyone—including the server admin.
+          <label class="checkbox-field e2ee-ack-field">
+            <input id="registerZeroRecoveryAck" type="checkbox" />
+            <span>I understand there is no password reset or recovery.</span>
+          </label>
+        </div>
         <button id="registerSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Create Account</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- VAULT UNLOCK GATE OVERLAY (E2EE MODE WHEN SESSION EXISTS BUT RAM KEYS ARE LOCKED) -->
+  <div id="vaultUnlockGate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Unlock Vault">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <img class="brand-logo" src="/static/icon.svg" width="34" height="34" alt="" aria-hidden="true" />
+        <span class="brand-text">NOTFLIX</span>
+      </div>
+      <p id="vaultUnlockSubtitle" class="auth-subtitle muted">Enter your password to unlock your encrypted vault.</p>
+      <div class="e2ee-badge">🔒 Post-Quantum E2EE · ML-KEM-1024 + AES-256-GCM</div>
+      <div id="vaultUnlockError" class="form-error hidden"></div>
+      <form id="vaultUnlockForm" class="auth-form">
+        <label class="field">
+          <span>Vault Password</span>
+          <input id="vaultUnlockPassword" type="password" autocomplete="current-password" required />
+        </label>
+        <button id="vaultUnlockSubmitBtn" class="btn btn-primary btn-lg auth-submit-btn" type="submit">Unlock Vault</button>
+        <button id="vaultUnlockSignOutBtn" class="btn btn-ghost btn-sm auth-submit-btn" type="button">Sign Out</button>
       </form>
     </div>
   </div>

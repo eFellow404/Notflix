@@ -1,0 +1,215 @@
+/* ---------- Season-Based Episodes Sidebar ---------- */
+
+.episodes-sidebar {
+  display: flex;
+  background: var(--bg-elevated);
+  border-radius: var(--radius);
+  flex-direction: column;
+  max-height: calc(100vh - 140px);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.sidebar-header,
+.season-selector-wrap,
+.episode-filter-bar { border-bottom: 1px solid var(--border); }
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+}
+
+.sidebar-header h3 { margin: 0; font-size: 0.98rem; }
+.sidebar-header-actions { display: flex; gap: 0.35rem; }
+
+.season-selector-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem 0.85rem;
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.season-tabs {
+  display: flex;
+  gap: 0.38rem;
+  padding-bottom: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.season-tab,
+.filter-pill {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+}
+
+.season-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.36rem 0.72rem;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.79rem;
+}
+
+.season-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.09); }
+.season-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+.season-tab.has-playing::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ff5b63;
+}
+
+.season-tab.active.has-playing::before { background: #fff; }
+
+.season-select-row { display: flex; align-items: center; gap: 0.35rem; }
+.season-select { flex: 1; min-width: 0; padding: 0.42rem 0.65rem; font-weight: 600; }
+.season-jump-btn { align-self: flex-start; }
+
+.reorder-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px solid rgba(245, 158, 11, 0.28);
+  color: #fcd34d;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.reorder-banner-actions { display: flex; align-items: center; gap: 0.35rem; }
+
+.episode-filter-bar { display: flex; align-items: center; gap: 0.45rem; padding: 0.55rem 0.85rem; }
+.episode-filter-bar input { padding: 0.34rem 0.62rem; font-size: 0.8rem; }
+
+.filter-pill { padding: 0.34rem 0.68rem; background: transparent; font-size: 0.76rem; }
+.filter-pill:hover { color: var(--text); background: var(--surface-2); }
+.filter-pill.active { color: var(--accent-light); }
+
+.episode-list { display: flex; flex-direction: column; gap: 0.35rem; padding: 0.55rem; overflow-y: auto; }
+
+.disc-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.4rem 0.2rem;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.disc-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+
+.ep-row-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.6rem 0.7rem;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background var(--t-fast), border-color var(--t-fast);
+}
+
+.ep-row-card:hover { background: rgba(255, 255, 255, 0.065); border-color: var(--border); }
+.ep-row-card.active { background: var(--accent-soft); border-color: rgba(229, 9, 20, 0.58); }
+.ep-row-card.watched:not(.active) .ep-row-title { color: rgba(243, 245, 250, 0.7); }
+
+.ep-row-main { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+
+.ep-thumb {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ep-thumb.loaded {
+  position: static;
+  width: 60px;
+  height: 34px;
+  opacity: 1;
+  border-radius: 5px;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--border);
+  pointer-events: auto;
+}
+
+.ep-code-pill {
+  flex-shrink: 0;
+  min-width: 44px;
+  padding: 0.22rem 0.4rem;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.ep-code-pill.extra { background: var(--warning-soft); color: var(--warning-text); }
+.ep-row-card.active .ep-code-pill { background: var(--accent); color: #fff; }
+
+.ep-row-body { display: flex; flex-direction: column; flex: 1; gap: 0.14rem; min-width: 0; }
+.ep-row-title { color: var(--text); font-size: 0.88rem; font-weight: 600; }
+.ep-row-meta { display: flex; align-items: center; gap: 0.45rem; color: var(--text-muted); font-size: 0.73rem; }
+.ep-row-actions { display: flex; align-items: center; gap: 0.25rem; flex-shrink: 0; }
+
+.ep-offline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 0.35rem;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+}
+
+.ep-offline-btn:hover { background: var(--surface-3); color: var(--text); border-color: var(--border); }
+.ep-offline-btn.is-saved { color: var(--success-text); background: var(--success-soft); border-color: var(--success-border); }
+.ep-offline-btn.is-downloading { color: var(--warning-text); background: var(--warning-soft); border-color: rgba(245, 158, 11, 0.45); font-variant-numeric: tabular-nums; }
+
+.reorder-btn {
+  padding: 0.16rem 0.4rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.reorder-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.16); }
+.reorder-btn:disabled { opacity: 0.25; }
+
+.ep-empty-msg { padding: 1.8rem 1rem; text-align: center; color: var(--text-muted); font-size: 0.84rem; }
+

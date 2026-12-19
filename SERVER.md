@@ -1,13 +1,14 @@
 # Notflix Server Guide (`notflix-server`)
 
-`notflix-server` is a dedicated, headless multi-user web server executable built from the same codebase as [Notflix](README.md). It leaves the local single-user `notflix` player completely untouched while letting you host a private personal media library—such as on a Raspberry Pi or home server—accessible to authorized users from any browser.
+`notflix-server` is a dedicated, headless multi-user web server executable built from the same codebase as [Notflix](README.md). It leaves the local single-user `notflix` player completely untouched (plaintext local folders) while running **mandatory zero-knowledge, hybrid post-quantum end-to-end encryption (E2EE)** on the server—so the server never sees your titles, filenames, posters, subtitles, video bytes, or watch history.
 
-Once signed in, the interface is **identical** to local Notflix (same layout, cinema player, hover scrub-bar previews, subtitles, audio remuxing, and keyboard shortcuts), plus:
+Once signed in and unlocked, the interface mirrors local Notflix (cinema player, hover scrub-bar previews, subtitles, audio remuxing, intro/outro skipping, and keyboard shortcuts), plus:
 
-- **Per-user accounts & watch progress**: Independent Continue Watching strip, resume timestamps, watched flags, and personal JSON watch-history export/import.
-- **Browser TV Show & Movie uploads**: Any authorized user can upload movies, episodes, `.srt`/`.vtt` subtitles, posters, or full TV show folders (`Season 1/`, `Subs/`, etc.) straight from their device using resumable 4 MiB chunked streaming.
-- **Shared by default + Private toggle**: Uploaded TV shows and movies are shared with everyone on the server by default, or can be set to **Private** (visible only to the uploader). Only the uploader or an admin can edit, append episodes to, or delete an upload.
-- **Shared server invite passcode**: Set an optional invite passcode so authorized users can register their own username and password without manual admin provisioning.
+- **Zero-knowledge post-quantum vaults**: Passwords run through an Argon2id split-KDF in the browser (`notflix-wasm`) so the server only receives an `auth_secret` and never sees your `master_key`. Per-user identity keys combine `ML-KEM-1024 + X25519` (`HKDF-SHA-512`), media blobs use `NFV1` 1 MiB chunked AES-256-GCM encryption, and item keys are wrapped per recipient to share shows securely.
+- **Strict zero-recovery policy**: There is no recovery key, no admin password reset, and no CLI `user add`/`user passwd`. The signup invite passcode is burned automatically on first setup if omitted/blank. **Forgetting your password permanently loses access to your encrypted data.**
+- **100% browser-side media processing**: Episode sorting, chapter & audio codec inspection, SRT→WebVTT conversion, intro/outro detection, fuzzy TVMaze/iTunes poster lookup, thumbnails, storyboards, and audio remuxing run in the browser via `notflix-wasm` and embedded single-threaded `@ffmpeg/core@0.12.6` (`static/wasm/ffmpeg/`). `notflix-server` does **not** need or run native `ffmpeg`/`ffprobe`.
+- **Shared by default + Private vaults**: Uploaded TV shows and movies are shared with current users by default (via hybrid PQ key wrapping) or can be set to **Private**. Encrypted playback state is stored per user (`vault_user_state`) and decrypted only in the browser.
+- **Shared server invite passcode**: Optionally set a passcode so authorized users can self-register their own keypair and account (burned after setup if left blank).
 
 **Jump to:** [Architecture](#architecture-overview) · [1. Install](#1-getting-notflix-server) · [2. Quick Start](#2-quick-start--first-run-setup) · [3. Raspberry Pi & Uni Wi-Fi](#3-raspberry-pi--university--shared-wi-fi-setup) · [4. Daily Usage](#4-using-the-server-daily-workflow) · [5. CLI Admin](#5-headless-cli-administration) · [6. Flags & Env Vars](#6-cli-flags--environment-variables-reference) · [7. Storage & Backups](#7-storage-layout-backups--upgrades) · [8. Troubleshooting](#8-troubleshooting)
 
@@ -17,14 +18,13 @@ Once signed in, the interface is **identical** to local Notflix (same layout, ci
 
 ```mermaid
 flowchart LR
-    Browser["Browser Clients (Laptop / Phone / Tablet)"] -->|HTTPS| Proxy["Tailscale Serve / Funnel or Caddy / Nginx"]
-    Proxy -->|"HTTP on 127.0.0.1:8080 (--trust-proxy)"| Server["notflix-server"]
-    Server --> DB["SQLite WAL (notflix-server.db)"]
-    Server --> Media["--media-root (tv / movies / .uploads)"]
-    Server --> Workers["Bounded FFmpeg Workers (intros / sprites / previews / remux)"]
+    Browser["Browser Clients (WebCrypto + notflix-wasm + embedded ffmpeg.wasm)"] -->|"HTTPS (required for WebCrypto)"| Proxy["Tailscale Serve / Funnel or Caddy / Nginx"]
+    Proxy -->|"HTTP on 127.0.0.1:8080 (--trust-proxy)"| Server["notflix-server (Zero-Knowledge E2EE)"]
+    Server --> DB["SQLite WAL (opaque vault tables + wrapped PQ keys)"]
+    Server --> Media["--media-root (vault / .uploads ciphertext blobs)"]
 ```
 
-- **Resource-safe on Raspberry Pi**: Background `IntroJobManager` (1 show scan at a time), `StoryboardManager` (1 sprite sheet at a time), and on-demand frame previews (max 4 concurrent, cached in RAM) are semaphore-bounded so video playback never stalls.
+- **Zero server-side transcoding or scanning**: Because the server holds only opaque `NFV1` ciphertext, `notflix-server` uses minimal CPU/RAM on Raspberry Pi and never invokes native `ffmpeg`, `ffprobe`, or background intro scanning. All plaintext routes (`/api/shows*`, `/api/episodes*`, `/api/uploads*`, `/api/fs/browse`, `/api/library/*`) are unmounted (`404`).
 
 ---
 
@@ -60,8 +60,8 @@ cargo build --release --bin notflix-server
 # Output binary: ./target/release/notflix-server
 ```
 
-> [!TIP]
-> Installing system `ffmpeg` (e.g. `sudo apt install -y ffmpeg` on Raspberry Pi OS / Debian / Ubuntu) provides instant audio track probing, on-the-fly AAC audio remuxing for AC3/DTS/TrueHD tracks, episode thumbnails, hover scrub-bar previews, and server-side intro/outro detection. If `ffmpeg` isn't on `PATH`, `notflix-server` automatically downloads static binaries into `<db_dir>/bin` in the background (disable with `--no-ffmpeg-download`).
+> [!NOTE]
+> `notflix-server` embeds single-threaded `@ffmpeg/core@0.12.6` and `notflix-wasm` directly inside the binary and does **not** require native `ffmpeg` on the server host. Clients perform encryption, intro/outro detection, thumbnails, storyboards, and audio remuxing locally in the browser over HTTPS (required for WebCrypto).
 
 ---
 
@@ -203,12 +203,12 @@ journalctl -u notflix-server -f
 
 > **Admins** also see a **Server Folder** tab inside `+ Add Media` to import folders already sitting inside `--media-root` without re-uploading them.
 
-### Automatic Intros, Outros & Hover Previews
-- When a TV show with 2+ episodes is uploaded, added, or rescanned—and proactively in the background even with no clients connected (`NOTFLIX_BACKGROUND_SCAN=0` to disable)—the server runs intro & outro detection (chapters → 8 kHz FFT spectral + Chroma audio → FFmpeg `16×12` visual fallback → silence & subtitle snapping) across all available CPU cores and pre-generates episode thumbnails and `240×135` sprite-sheet storyboards ahead of playback.
+### Automatic Intros, Outros & Hover Previews (Client-Side WASM)
+- During browser upload (and on demand via re-scan in the show drawer), your browser runs episode sorting, chapter/audio-codec probing, subtitle conversion, fuzzy poster matching, thumbnail & `240×135` storyboard generation, and intro/outro detection locally using `notflix-wasm` and embedded `ffmpeg.wasm` before encrypting the outputs into `NFV1` vault blobs. The server never decrypts video or audio.
 
 ### Mobile App & Offline Downloads
 - Install Notflix to your phone or tablet home screen as a PWA (`Add to Home Screen`) over HTTPS (such as `tailscale serve`).
-- Tap **↓ Save Offline** or **↓ Season** to store videos and subtitles in browser storage for Offline Mode playback on flights/commutes, or **⤓ Download File** to save the video file directly to your device (with HTTP 206 resume support). Local watch progress automatically syncs back to your server account when you reconnect; signing out clears cached offline media for privacy.
+- Tap **↓ Save Offline** or **↓ Season** to store encrypted `NFV1` blobs locally for Offline Mode playback (decrypted on the fly by the Service Worker `/e2ee-media/<blobId>` handler using RAM-only keys while unlocked), or **⤓ Download File** to decrypt and save the file directly to your device. Watch state syncs back to your server vault as encrypted blobs when you reconnect; locking or signing out clears RAM keys.
 
 ### Managing Uploads & Account Settings
 - **Rename / Change Visibility:** Click the edit icon on any show or movie you own to rename it or toggle **Shared** / **Private**.
@@ -219,18 +219,11 @@ journalctl -u notflix-server -f
 
 ## 5. Headless CLI Administration
 
-Manage accounts and the shared invite passcode directly on the server machine (helpful for headless provisioning or admin password recovery):
+Under mandatory zero-knowledge E2EE, the server cannot mint user keypairs or reset forgotten passwords. CLI administration is limited to listing/deleting accounts and managing the invite passcode:
 
 ```bash
-# Create accounts (prompts on stdin if --password is omitted)
-notflix-server user add alice --admin
-notflix-server user add bob --quota-gb 50
-
-# List users, roles, used storage, and quotas
+# List users, roles, used encrypted storage, and quotas
 notflix-server user list
-
-# Reset a user's password
-notflix-server user passwd alice
 
 # Delete an account (protected against deleting the last remaining admin)
 notflix-server user delete bob
@@ -240,7 +233,7 @@ notflix-server passcode set my-secret-invite-code
 notflix-server passcode disable
 ```
 
-> Pass `--db /path/to/notflix-server.db` before or after the subcommand (e.g. `notflix-server --db /mnt/notflix-server.db user list`) when using a custom database path.
+> Pass `--db /path/to/notflix-server.db` before or after the subcommand (e.g. `notflix-server --db /mnt/notflix-server.db user list`) when using a custom database path. `user add` and `user passwd` are intentionally removed to preserve zero-knowledge E2EE.
 
 ---
 
@@ -283,14 +276,11 @@ notflix-server passcode disable
 
 ```text
 <media-root>/
-  .uploads/        # Staging 4 MiB chunked .part files (stale files >24h cleaned on startup)
-  tv/              # Uploaded TV shows (preserving Season/Disc/Subs subfolders)
-  movies/          # Uploaded movies (video + optional subtitles & poster)
+  .uploads/        # Staging 4 MiB chunked ciphertext .part files (stale files >24h cleaned on startup)
+  vault/           # Opaque NFV1 encrypted blobs (videos, subtitles, posters, thumbnails, storyboards)
 
 <db_dir>/
-  notflix-server.db       # SQLite WAL database (users, sessions, shows, per-user progress)
-  bin/                    # Managed ffmpeg/ffprobe binaries (if auto-downloaded)
-  thumbs/                 # Cached episode thumbnails & thumbs/sprites/ hover storyboards
+  notflix-server.db       # SQLite WAL database (users, PQ key bundles, opaque vault metadata & wrapped keys)
 ```
 
 ### Safe SQLite Backup & Binary Upgrade
@@ -316,9 +306,9 @@ sudo systemctl restart notflix-server
 | **Upload fails with `507 Insufficient Storage`** | Free space on `--media-root` would drop below `--min-free-gb` (default `2 GiB`). Free disk space or lower `--min-free-gb`. |
 | **Upload fails with `413 Payload Too Large`** | Upload exceeds the user's storage quota. Raise or clear the quota (`0` = unlimited) in **Account → Admin** or with `notflix-server user add/admin`. |
 | **Slow playback on university Wi-Fi** | Run `tailscale status` on your laptop while streaming. `direct` is peer-to-peer over campus Wi-Fi; `relay` means campus firewall blocked UDP hole-punching and Tailscale routed via an encrypted DERP relay. |
-| **No audio on AC3 / DTS / TrueHD files** | Ensure `ffmpeg` and `ffprobe` are installed (`sudo apt install -y ffmpeg`). Notflix detects incompatible codecs and offers **Fix Audio (Remux)**, copying video losslessly (`-c:v copy`) while transcoding audio to stereo AAC. |
-| **No hover scrub-bar previews** | Requires `ffmpeg` to extract frames and generate sprites. Install system `ffmpeg` or check `GET /api/health` for `ffmpeg_available: true`. |
-| **Locked out of admin account** | Run `notflix-server user passwd <admin-username>` directly in the server's terminal to reset the password. |
+| **No audio on AC3 / DTS / TrueHD files** | Notflix inspects audio codecs in the browser and offers client-side **Fix Audio (Remux)** powered by embedded `@ffmpeg/core` (`ffmpeg.wasm`) with zero server-side transcoding. |
+| **No hover scrub-bar previews** | Storyboards and thumbnails are generated client-side during upload using embedded `ffmpeg.wasm`. |
+| **Forgotten password / locked out of account** | **Not recoverable.** Under strict zero-recovery E2EE, neither admins nor the server CLI can decrypt or reset a user's password or vault. To recover a server instance, delete the account or start from a fresh database. |
 
 ---
 

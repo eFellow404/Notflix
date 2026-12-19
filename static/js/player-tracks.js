@@ -37,6 +37,17 @@ function saveSubtitlePref(enabled, lang = "") {
   storageSet(SUBTITLE_PREF_KEY, JSON.stringify({ enabled: Boolean(enabled), lang: lang || "" }));
 }
 
+function resolvePreferredSubtitleIndex(tracks) {
+  const pref = readSubtitlePref();
+  if (!pref.enabled || !Array.isArray(tracks) || tracks.length === 0) return -1;
+  if (pref.lang) {
+    const wanted = pref.lang.toLowerCase();
+    const idx = tracks.findIndex((t) => (t.lang || "").toLowerCase() === wanted);
+    if (idx >= 0) return idx;
+  }
+  return 0;
+}
+
 export function syncSubtitleTrackModes() {
   const video = byId("videoPlayer");
   const tracks = video.textTracks;
@@ -62,6 +73,10 @@ export function syncSubtitleTrackModes() {
 export function updateAudioButtonUI() {
   const btn = byId("ctrlAudioBtn");
   if (!btn) return;
+  if (state.e2eeEnabled) {
+    btn.classList.add("hidden");
+    return;
+  }
   const showBtn = state.audioTracks.length > 1 || state.needsRemuxHint || state.remuxMode;
   btn.classList.toggle("hidden", !showBtn);
   btn.classList.toggle("is-on", state.remuxMode);
@@ -122,21 +137,12 @@ export function loadOfflineSubtitleTracks(subtitles = []) {
     video.appendChild(tr);
   }
 
-  const pref = readSubtitlePref();
-  if (pref.enabled && state.subtitleTracks.length > 0) {
-    let idx = -1;
-    if (pref.lang) {
-      const wanted = pref.lang.toLowerCase();
-      idx = state.subtitleTracks.findIndex((t) => (t.lang || "").toLowerCase() === wanted);
-    }
-    state.activeSubtitleIndex = idx >= 0 ? idx : 0;
-  } else {
-    state.activeSubtitleIndex = -1;
-  }
+  state.activeSubtitleIndex = resolvePreferredSubtitleIndex(state.subtitleTracks);
   syncSubtitleTrackModes();
 }
 
 export async function loadEpisodeTracks(episodeId, token) {
+  if (state.e2eeEnabled) return;
   try {
     const encodedId = encodePath(episodeId);
     const data = await api(`/api/episodes/${encodedId}/tracks`);
@@ -162,17 +168,7 @@ export async function loadEpisodeTracks(episodeId, token) {
       video.appendChild(tr);
     }
 
-    const pref = readSubtitlePref();
-    if (pref.enabled && subtitles.length > 0) {
-      let idx = -1;
-      if (pref.lang) {
-        const wanted = pref.lang.toLowerCase();
-        idx = subtitles.findIndex((t) => (t.lang || "").toLowerCase() === wanted);
-      }
-      state.activeSubtitleIndex = idx >= 0 ? idx : 0;
-    } else {
-      state.activeSubtitleIndex = -1;
-    }
+    state.activeSubtitleIndex = resolvePreferredSubtitleIndex(subtitles);
 
     syncSubtitleTrackModes();
     updateAudioButtonUI();
@@ -208,6 +204,10 @@ export function cycleSubtitles({ fromKeyboard = false } = {}) {
 
 export async function startRemuxStream(ep, startSec = 0, audioIdx = 0, { autoPlay = true } = {}) {
   if (!ep) return false;
+  if (state.e2eeEnabled) {
+    showToast("Server-side audio remux is unavailable in E2EE mode.");
+    return false;
+  }
   const offset = Math.max(0, Math.floor(Number.isFinite(startSec) ? startSec : 0));
   const url = `/api/episodes/${encodePath(ep.id)}/stream?remux=1&start=${offset}&audio=${encodePath(audioIdx)}`;
 

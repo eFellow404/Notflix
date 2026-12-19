@@ -18,7 +18,8 @@ use crate::updater::{
 use crate::{BUILD_SHA, VERSION};
 
 use super::auth::AdminScope;
-use super::{json_no_store, lock_unpoisoned, parse_json, run_blocking, AppState};
+use super::http::{json_no_store, lock_unpoisoned, parse_json, run_blocking};
+use super::AppState;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -67,6 +68,7 @@ pub(super) async fn handle_health(State(state): State<AppState>) -> Response {
             "build_sha": BUILD_SHA,
             "commit": commit,
             "auth_enabled": state.server_config.auth_enabled,
+            "e2ee_enabled": state.server_config.e2ee_enabled,
             "ffmpeg_available": ff.ffmpeg_available,
             "ffprobe_available": ff.ffprobe_available,
             "ffmpeg_status": ff.status,

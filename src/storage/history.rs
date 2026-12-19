@@ -10,7 +10,7 @@ use crate::linked_list::{EpisodeLinkedList, EpisodeNode};
 use crate::util::{finite_non_negative, utc_now};
 
 use super::schema::{
-    fetch_shows_for, load_all_episodes_by_show_for, load_linked_list_for,
+    fetch_shows_for, load_all_episodes_by_show_for, load_linked_list_for, resolve_scoped_duration,
     upsert_user_episode_state, WATCH_HISTORY_EXPORT_VERSION,
 };
 use super::shows::ShowRecord;
@@ -198,6 +198,121 @@ fn resolve_markers<'a>(
     }
 }
 
+fn import_single_episode(
+    tx: &Transaction<'_>,
+    show_id: &str,
+    local_ep: &EpisodeNode,
+    exp_ep: &ExportEpisode,
+    scope: &UserScope,
+    can_edit_markers: bool,
+    now: &str,
+) -> Result<()> {
+    let ep_id = local_ep.id.as_str();
+    let mut pos = finite_non_negative(exp_ep.position_sec);
+    let dur = resolve_scoped_duration(scope, local_ep.duration_sec, Some(exp_ep.duration_sec));
+    if dur > 0.0 && pos > dur {
+        pos = dur;
+    }
+
+    match scope {
+        UserScope::Local => {
+            let m = resolve_markers(exp_ep, local_ep);
+            tx.prepare_cached(
+                "UPDATE episodes
+                 SET position_sec = ?1, duration_sec = ?2, watched = ?3,
+                     intro_start_sec = ?4, intro_end_sec = ?5, intro_source = ?6,
+                     outro_start_sec = ?7, outro_source = ?8
+                 WHERE id = ?9 AND show_id = ?10",
+            )?
+            .execute(params![
+                pos,
+                dur,
+                i64::from(exp_ep.watched),
+                m.intro_start,
+                m.intro_end,
+                m.intro_source,
+                m.outro_start,
+                m.outro_source,
+                ep_id,
+                show_id,
+            ])?;
+        }
+        UserScope::User { id, .. } => {
+            if dur != local_ep.duration_sec {
+                tx.prepare_cached("UPDATE episodes SET duration_sec = ?1 WHERE id = ?2")?
+                    .execute(params![dur, ep_id])?;
+            }
+            upsert_user_episode_state(tx, id, ep_id, pos, exp_ep.watched, now)?;
+
+            if can_edit_markers
+                && (exp_ep.intro_start_sec.is_some() || exp_ep.outro_start_sec.is_some())
+            {
+                let m = resolve_markers(exp_ep, local_ep);
+                tx.prepare_cached(
+                    "UPDATE episodes
+                     SET intro_start_sec = ?1, intro_end_sec = ?2, intro_source = ?3,
+                         outro_start_sec = ?4, outro_source = ?5
+                     WHERE id = ?6 AND show_id = ?7",
+                )?
+                .execute(params![
+                    m.intro_start,
+                    m.intro_end,
+                    m.intro_source,
+                    m.outro_start,
+                    m.outro_source,
+                    ep_id,
+                    show_id,
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn import_show_cursor(
+    tx: &Transaction<'_>,
+    show_id: &str,
+    lookup: &EpisodeLookup<'_>,
+    exp_show: &ExportShow,
+    scope: &UserScope,
+) -> Result<()> {
+    let cur_id = exp_show
+        .current_episode_relative_path
+        .as_deref()
+        .and_then(|cur_rel| lookup.find_current_id(cur_rel));
+    let last_watched = exp_show
+        .last_watched_at
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+
+    if cur_id.is_none() && last_watched.is_none() {
+        return Ok(());
+    }
+
+    match scope {
+        UserScope::Local => {
+            tx.prepare_cached(
+                "UPDATE shows
+                 SET current_episode_id = COALESCE(?1, current_episode_id),
+                     last_watched_at = COALESCE(?2, last_watched_at)
+                 WHERE id = ?3",
+            )?
+            .execute(params![cur_id, last_watched, show_id])?;
+        }
+        UserScope::User { id, .. } => {
+            tx.prepare_cached(
+                "INSERT INTO user_show_state (user_id, show_id, current_episode_id, last_watched_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id, show_id) DO UPDATE SET
+                     current_episode_id = COALESCE(excluded.current_episode_id, user_show_state.current_episode_id),
+                     last_watched_at = COALESCE(excluded.last_watched_at, user_show_state.last_watched_at)",
+            )?
+            .execute(params![id, show_id, cur_id, last_watched])?;
+        }
+    }
+    Ok(())
+}
+
 fn import_show_history(
     tx: &Transaction<'_>,
     local_show: &ShowRecord,
@@ -220,109 +335,19 @@ fn import_show_history(
             skipped += 1;
             continue;
         };
-        let ep_id = local_ep.id.as_str();
-
-        let mut pos = finite_non_negative(exp_ep.position_sec);
-        let incoming_dur = exp_ep.duration_sec.is_finite() && exp_ep.duration_sec > 0.0;
-        let dur = match scope {
-            UserScope::Local if incoming_dur => exp_ep.duration_sec,
-            UserScope::User { .. } if incoming_dur && local_ep.duration_sec <= 0.0 => {
-                exp_ep.duration_sec
-            }
-            _ => local_ep.duration_sec,
-        };
-        if dur > 0.0 && pos > dur {
-            pos = dur;
-        }
-
-        match scope {
-            UserScope::Local => {
-                let m = resolve_markers(exp_ep, local_ep);
-                tx.prepare_cached(
-                    "UPDATE episodes
-                     SET position_sec = ?1, duration_sec = ?2, watched = ?3,
-                         intro_start_sec = ?4, intro_end_sec = ?5, intro_source = ?6,
-                         outro_start_sec = ?7, outro_source = ?8
-                     WHERE id = ?9 AND show_id = ?10",
-                )?
-                .execute(params![
-                    pos,
-                    dur,
-                    i64::from(exp_ep.watched),
-                    m.intro_start,
-                    m.intro_end,
-                    m.intro_source,
-                    m.outro_start,
-                    m.outro_source,
-                    ep_id,
-                    &local_show.id,
-                ])?;
-            }
-            UserScope::User { id, .. } => {
-                if dur != local_ep.duration_sec {
-                    tx.prepare_cached("UPDATE episodes SET duration_sec = ?1 WHERE id = ?2")?
-                        .execute(params![dur, ep_id])?;
-                }
-                upsert_user_episode_state(tx, id, ep_id, pos, exp_ep.watched, &now)?;
-
-                if can_edit_markers
-                    && (exp_ep.intro_start_sec.is_some() || exp_ep.outro_start_sec.is_some())
-                {
-                    let m = resolve_markers(exp_ep, local_ep);
-                    tx.prepare_cached(
-                        "UPDATE episodes
-                         SET intro_start_sec = ?1, intro_end_sec = ?2, intro_source = ?3,
-                             outro_start_sec = ?4, outro_source = ?5
-                         WHERE id = ?6 AND show_id = ?7",
-                    )?
-                    .execute(params![
-                        m.intro_start,
-                        m.intro_end,
-                        m.intro_source,
-                        m.outro_start,
-                        m.outro_source,
-                        ep_id,
-                        &local_show.id,
-                    ])?;
-                }
-            }
-        }
+        import_single_episode(
+            tx,
+            &local_show.id,
+            local_ep,
+            exp_ep,
+            scope,
+            can_edit_markers,
+            &now,
+        )?;
         updated += 1;
     }
 
-    let cur_id = exp_show
-        .current_episode_relative_path
-        .as_deref()
-        .and_then(|cur_rel| lookup.find_current_id(cur_rel));
-    let last_watched = exp_show
-        .last_watched_at
-        .as_deref()
-        .filter(|s| !s.trim().is_empty());
-
-    if cur_id.is_some() || last_watched.is_some() {
-        match scope {
-            UserScope::Local => {
-                tx.prepare_cached(
-                    "UPDATE shows
-                     SET current_episode_id = COALESCE(?1, current_episode_id),
-                         last_watched_at = COALESCE(?2, last_watched_at)
-                     WHERE id = ?3",
-                )?
-                .execute(params![cur_id, last_watched, &local_show.id])?;
-            }
-            UserScope::User { id, .. } => {
-                tx.prepare_cached(
-                    "INSERT INTO user_show_state (user_id, show_id, current_episode_id, last_watched_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(user_id, show_id) DO UPDATE SET
-                         current_episode_id = COALESCE(excluded.current_episode_id, user_show_state.current_episode_id),
-                         last_watched_at = COALESCE(excluded.last_watched_at, user_show_state.last_watched_at)",
-                )?
-                .execute(params![id, &local_show.id, cur_id, last_watched])?;
-            }
-        }
-    }
-
+    import_show_cursor(tx, &local_show.id, &lookup, exp_show, scope)?;
     Ok((updated, skipped))
 }
 

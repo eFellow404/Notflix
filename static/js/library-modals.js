@@ -13,6 +13,7 @@ import {
   withButtonBusy,
 } from "./utils.js";
 import { state } from "./state.js";
+import { deleteVaultItem, updateVaultItemMeta } from "./vault-api.js";
 
 const registeredModals = [];
 
@@ -50,8 +51,10 @@ export function registerModal({ backdropId, closeIds = [], onClose = null, canCl
 }
 
 export function isAnyModalOpen() {
-  const authGate = byId("authGate");
-  if (authGate && !authGate.classList.contains("hidden")) return true;
+  for (const gateId of ["authGate", "vaultUnlockGate"]) {
+    const gate = byId(gateId);
+    if (gate && !gate.classList.contains("hidden")) return true;
+  }
   return registeredModals.some((m) => m.isOpen());
 }
 
@@ -216,13 +219,20 @@ async function confirmRenameShow() {
   }
 
   await runBusyWithError(byId("confirmRenameShowBtn"), null, "renameModalError", async () => {
-    const payload = state.authEnabled
-      ? { name: newName, visibility: pendingRenameVisibility }
-      : { name: newName };
-    await api(`/api/shows/${encodePath(showId)}`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    });
+    if (state.e2eeEnabled) {
+      await updateVaultItemMeta(showId, {
+        name: newName,
+        visibility: pendingRenameVisibility,
+      });
+    } else {
+      const payload = state.authEnabled
+        ? { name: newName, visibility: pendingRenameVisibility }
+        : { name: newName };
+      await api(`/api/shows/${encodePath(showId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+    }
     renameModalHandle?.close();
     showToast(
       state.authEnabled ? `Updated "${newName}"` : `Renamed show to "${newName}"`,
@@ -257,7 +267,11 @@ async function confirmDeleteShow() {
   if (!showId) return;
   await withButtonBusy(byId("confirmDeleteShowBtn"), null, async () => {
     try {
-      await api(`/api/shows/${encodePath(showId)}`, { method: "DELETE" });
+      if (state.e2eeEnabled) {
+        await deleteVaultItem(showId);
+      } else {
+        await api(`/api/shows/${encodePath(showId)}`, { method: "DELETE" });
+      }
       deleteModalHandle?.close();
       showToast("Removed show from library");
       await modalCallbacks.onLibraryChanged();

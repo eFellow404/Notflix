@@ -7,7 +7,19 @@ import {
   renderSeasonSidebar,
 } from "./js/sidebar.js";
 import { initUpdater } from "./js/updater.js";
-import { applyServerModeUI, checkAuthStatus, initAuth, showAuthGate } from "./js/auth.js";
+import {
+  applyServerModeUI,
+  checkAuthStatus,
+  hideVaultUnlockGate,
+  initAuth,
+  showAuthGate,
+  showVaultUnlockGate,
+} from "./js/auth.js";
+import { checkSecureContext, isVaultUnlocked } from "./js/crypto.js";
+import {
+  checkAndSyncMissingSharedKeys,
+  clearVaultState,
+} from "./js/vault-api.js";
 import { initUpload, openUploadModal } from "./js/upload.js";
 import {
   getOfflineCount,
@@ -44,9 +56,18 @@ import {
 function handleLoggedOut() {
   stopPlaybackForLogout();
   clearLibraryView();
+  clearVaultState();
+  state.vaultUnlocked = false;
+  hideVaultUnlockGate?.();
+}
+
+function syncHttpsBanner() {
+  const showWarning = Boolean(state.e2eeEnabled && !checkSecureContext());
+  byId("httpsRequiredBanner")?.classList.toggle("hidden", !showWarning);
 }
 
 async function loadAuthenticatedApp() {
+  syncHttpsBanner();
   try {
     const health = await api("/api/health");
     state.ffmpegAvailable = Boolean(health.ffmpeg_available);
@@ -56,6 +77,9 @@ async function loadAuthenticatedApp() {
   await refreshOfflineCache();
   await syncPendingOfflineProgress().catch(() => 0);
   await loadLibrary();
+  if (state.e2eeEnabled && isVaultUnlocked() && !state.offlineMode) {
+    void checkAndSyncMissingSharedKeys({ autoSync: true });
+  }
 }
 
 async function attemptReconnect({ silent = false } = {}) {
@@ -69,10 +93,15 @@ async function attemptReconnect({ silent = false } = {}) {
   }
 
   state.offlineMode = false;
+  syncHttpsBanner();
   if (state.authEnabled) {
     applyServerModeUI();
     if (!state.currentUser) {
       showAuthGate();
+      return false;
+    }
+    if (state.e2eeEnabled && !isVaultUnlocked()) {
+      showVaultUnlockGate?.();
       return false;
     }
   } else {
@@ -129,6 +158,9 @@ function wireModules() {
   onById("offlineEpBtn", "click", handleOfflineEpisodeButtonClick);
   onById("downloadFileBtn", "click", handleDownloadFileButtonClick);
   onById("offlineReconnectBtn", "click", () => attemptReconnect());
+  onById("syncSharedKeysBtn", "click", () => {
+    void checkAndSyncMissingSharedKeys({ autoSync: true });
+  });
 
   window.addEventListener("popstate", (ev) => {
     if (ev.state?.view === "watch" && ev.state.showId) {
@@ -198,6 +230,7 @@ async function init() {
       const profile = getStoredOfflineProfile();
       if (profile?.authEnabled) {
         state.authEnabled = true;
+        state.e2eeEnabled = Boolean(profile.e2eeEnabled);
         state.currentUser = profile.user || null;
         applyServerModeUI();
       } else {
@@ -206,6 +239,12 @@ async function init() {
       await refreshOfflineCache();
       if (getOfflineCount() > 0) {
         state.offlineMode = true;
+        if (state.e2eeEnabled && !isVaultUnlocked()) {
+          syncHttpsBanner();
+          showVaultUnlockGate?.();
+          showToast("Offline mode — unlock your vault to view saved downloads.");
+          return;
+        }
         await loadLibrary();
         showToast("Offline mode — showing saved downloads.");
         return;
@@ -214,10 +253,16 @@ async function init() {
     state.authEnabled = false;
   }
 
+  syncHttpsBanner();
+
   if (state.authEnabled) {
     applyServerModeUI();
     if (!state.currentUser) {
       showAuthGate();
+      return;
+    }
+    if (state.e2eeEnabled && !isVaultUnlocked()) {
+      showVaultUnlockGate?.();
       return;
     }
   } else {

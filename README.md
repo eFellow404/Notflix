@@ -11,7 +11,7 @@ A lightweight, single-binary TV show & movie player written in **Rust**, built f
 | Executable | Best For | Auth & Storage | Highlights |
 | --- | --- | --- | --- |
 | **`notflix`** | Personal local playback on your computer | Single-user, zero-login (`127.0.0.1:8080`) | Auto-opens browser, instant folder browser, automatic self-updates |
-| **`notflix-server`** | Hosting on a Raspberry Pi or home server | Multi-user Argon2id accounts, `HttpOnly` cookies, invite passcode | Browser TV & Movie chunked uploads, Shared/Private visibility, per-user progress — see **[SERVER.md](SERVER.md)** |
+| **`notflix-server`** | Hosting on a Raspberry Pi or home server | Mandatory zero-knowledge post-quantum E2EE (`ML-KEM-1024 + X25519`), Argon2id split-KDF, `HttpOnly` cookies, invite passcode | Client-encrypted TV & Movie uploads (`NFV1`), in-browser WASM intro detection & `ffmpeg.wasm`, Shared/Private vaults — see **[SERVER.md](SERVER.md)** |
 
 Both binaries embed the exact same web UI (`rust-embed`) and SQLite engine (`rusqlite`), so once signed in on `notflix-server`, the interface and player feel identical to local `notflix`.
 
@@ -138,10 +138,10 @@ GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) 
 # JavaScript ES-module syntax check
 for f in static/app.js static/js/*.js; do node --input-type=module --check < "$f" || exit 1; done
 
-# Formatting, lints, and full Rust test suite
+# Formatting, lints, and full workspace test suite
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 See **[AGENTS.md](AGENTS.md)** for the full architecture map, REST API reference, and contributor invariants.
@@ -151,7 +151,7 @@ See **[AGENTS.md](AGENTS.md)** for the full architecture map, REST API reference
 ## Security Note
 
 - **`notflix`** is a **local personal media player** bound to `127.0.0.1` by default without authentication. Never expose `notflix --host 0.0.0.0` directly on an untrusted network.
-- **`notflix-server`** enforces Argon2id password & passcode hashing, `HttpOnly; SameSite=Lax` session cookies, IP login/signup rate limiting, and `--media-root` path jailing. Always serve it over HTTPS (e.g., Tailscale Serve/Funnel or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
+- **`notflix-server`** enforces **mandatory zero-knowledge hybrid post-quantum E2EE** (`ML-KEM-1024 + X25519`, Argon2id split-KDF, `NFV1` AES-256-GCM chunked blobs, strict zero-recovery policy), `HttpOnly; SameSite=Lax` session cookies, and IP login/signup rate limiting. Plaintext media endpoints are unmounted in E2EE mode. Always serve it over HTTPS (required for browser WebCrypto; e.g., Tailscale Serve/Funnel or a TLS reverse proxy with `--trust-proxy`); see **[SERVER.md](SERVER.md)**.
 
 ## Legal, Content & Attribution
 

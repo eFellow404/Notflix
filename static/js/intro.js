@@ -1,3 +1,5 @@
+// Intro/outro UI overlay, manual editor facade, and scan orchestration wiring.
+
 import {
   api,
   byId,
@@ -13,19 +15,28 @@ import {
 import {
   getEffectiveDuration,
   getEffectiveTime,
-  getEpisodeById,
-  setLinkedList,
   state,
   updateEpisodeInState,
 } from "./state.js";
+import {
+  configureIntroScan,
+  runIntroDetection,
+  syncIntroScanStatus,
+} from "./intro-scan.js";
+import {
+  getVaultItemEntry,
+  getVaultUserState,
+  saveVaultItemMetadata,
+  saveVaultUserState,
+} from "./vault-api.js";
+
+export { syncIntroScanStatus };
 
 let callbacks = {
   onIntroUpdated: () => {},
   onAfterSkipIntro: () => {},
   onSeekTo: null,
 };
-
-const POLL_INTERVAL_MS = 1200;
 
 let dom = null;
 let lastSkipTimeText = "";
@@ -59,10 +70,6 @@ function setScanningState(scanning) {
     detectIntrosBtn.disabled = state.introScanning;
     detectIntrosBtn.textContent = state.introScanning ? "Scanning…" : "↻ Re-scan Intro";
   }
-}
-
-function isScanCancelled(token, showId) {
-  return token !== state.introScanToken || !state.activeShow || state.activeShow.id !== showId;
 }
 
 function seekVideo(target, opts = {}) {
@@ -189,163 +196,54 @@ export function refreshIntroUI(statusOverride = null) {
   updateSkipIntroVisibility();
 }
 
-function syncEpisodeIntroFromLinkedList() {
-  if (!state.linkedList || !state.currentEpisode) return;
-  const updated = getEpisodeById(state.currentEpisode.id);
-  if (updated) {
-    state.currentEpisode = updated;
-  }
-  refreshIntroUI();
-  callbacks.onIntroUpdated();
-}
+configureIntroScan({
+  setScanningState,
+  refreshIntroUI,
+  onIntroUpdated: () => callbacks.onIntroUpdated(),
+});
 
-function applyShowIntroResponse(data) {
-  if (data.show) state.activeShow = data.show;
-  if (data.linked_list) setLinkedList(data.linked_list);
-  syncEpisodeIntroFromLinkedList();
-}
+async function persistVaultIntroChange(ep, spanOrNull) {
+  const itemId = state.activeShow?.id || ep.show_id;
+  if (!itemId) throw new Error("Missing vault item ID.");
+  const curState = getVaultUserState(itemId);
+  const nextEpState = { ...(curState.episodes?.[ep.id] || {}) };
+  let metaPatch;
+  let uiPatch;
 
-function notifyScanResult(res, { silent = false } = {}) {
-  if (res.error) {
-    if (!silent) showToast(`Intro detection failed: ${res.error}`);
-    return;
-  }
-  const detectedCount = res.detected_count || 0;
-  if (detectedCount > 0) {
-    showToast("Intro detected", "success");
-  } else if (!silent) {
-    showToast("No shared intro found — click Intro to mark it manually.");
-  }
-}
-
-function formatStatusText(status) {
-  if (status?.ffmpeg_downloading) {
-    const pct =
-      typeof status.ffmpeg_progress === "number" && Number.isFinite(status.ffmpeg_progress)
-        ? Math.round(status.ffmpeg_progress)
-        : null;
-    return pct !== null
-      ? `Downloading audio engine (${pct}%)…`
-      : "Downloading audio engine…";
-  }
-  const phase = status?.phase || "";
-  return phase || "Scanning…";
-}
-
-async function pollIntroStatus(
-  showId,
-  { token, silent = false, initialStatus = null } = {}
-) {
-  setScanningState(true);
-  let lastDetectedCount = Number(initialStatus?.detected_count) || 0;
-  if (initialStatus) {
-    refreshIntroUI(formatStatusText(initialStatus));
+  if (spanOrNull) {
+    const { startSec, endSec } = spanOrNull;
+    nextEpState.intro_start_sec = startSec;
+    nextEpState.intro_end_sec = endSec;
+    nextEpState.intro_source = "manual";
+    delete nextEpState.intro_cleared;
+    metaPatch = { intro_start_sec: startSec, intro_end_sec: endSec, intro_source: "manual" };
+    uiPatch = { id: ep.id, ...metaPatch };
+  } else {
+    delete nextEpState.intro_start_sec;
+    delete nextEpState.intro_end_sec;
+    nextEpState.intro_cleared = true;
+    nextEpState.intro_source = "manual";
+    metaPatch = { intro_start_sec: null, intro_end_sec: null, intro_source: "none" };
+    uiPatch = { id: ep.id, ...metaPatch };
   }
 
-  try {
-    let firstPoll = !initialStatus;
-    while (!isScanCancelled(token, showId)) {
-      if (!firstPoll) {
-        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-        if (isScanCancelled(token, showId)) return;
-      }
-      firstPoll = false;
+  await saveVaultUserState(itemId, {
+    ...curState,
+    version: 1,
+    episodes: { ...(curState.episodes || {}), [ep.id]: nextEpState },
+  });
 
-      const status = await api(`/api/shows/${encodePath(showId)}/intro-status`);
-      if (isScanCancelled(token, showId)) return;
-
-      if (status.scanning) {
-        const curDetected = Number(status.detected_count) || 0;
-        if (curDetected > lastDetectedCount) {
-          lastDetectedCount = curDetected;
-          try {
-            const data = await api(`/api/shows/${encodePath(showId)}`);
-            if (isScanCancelled(token, showId)) return;
-            applyShowIntroResponse(data);
-          } catch {
-            // Non-fatal; final poll will reconcile full show state
-          }
-        }
-        refreshIntroUI(formatStatusText(status));
-        continue;
-      }
-
-      const data = await api(`/api/shows/${encodePath(showId)}`);
-      if (isScanCancelled(token, showId)) return;
-      applyShowIntroResponse(data);
-      notifyScanResult(status, { silent });
-      return;
-    }
-  } catch (err) {
-    if (err.status === 401 && state.authEnabled) return;
-    if (!isScanCancelled(token, showId)) {
-      refreshIntroUI();
-      if (!silent) {
-        showToast(`Intro detection failed: ${err.message}`);
-      }
-    }
-  } finally {
-    if (token === state.introScanToken) {
-      setScanningState(false);
-      refreshIntroUI();
+  if (state.activeShow?.can_manage !== false) {
+    const entry = getVaultItemEntry(itemId);
+    if (entry && Array.isArray(entry.metadata?.episodes)) {
+      const nextEps = entry.metadata.episodes.map((e) =>
+        e.id === ep.id ? { ...e, ...metaPatch } : e
+      );
+      await saveVaultItemMetadata(itemId, { ...entry.metadata, episodes: nextEps });
     }
   }
-}
 
-export async function syncIntroScanStatus(showId) {
-  const token = ++state.introScanToken;
-
-  try {
-    const status = await api(`/api/shows/${encodePath(showId)}/intro-status`);
-    if (isScanCancelled(token, showId)) return;
-
-    if (status.scanning === true) {
-      await pollIntroStatus(showId, { token, silent: true, initialStatus: status });
-      return;
-    }
-
-    const eps = state.linkedList?.episodes || [];
-    const canManage = state.activeShow?.can_manage !== false;
-    if (!state.activeShow?.intro_scanned_at && eps.length >= 2 && canManage) {
-      await runIntroDetection(showId, { force: false, silent: true });
-    }
-  } catch {
-    // Non-fatal if background intro status check fails
-  }
-}
-
-async function runIntroDetection(showId, { force = false, silent = false } = {}) {
-  const token = ++state.introScanToken;
-
-  setScanningState(true);
-  refreshIntroUI("Scanning…");
-
-  try {
-    const res = await api(`/api/shows/${encodePath(showId)}/detect-intros`, {
-      method: "POST",
-      body: JSON.stringify({ force }),
-    });
-    if (isScanCancelled(token, showId)) return;
-
-    if (res.scanning === true) {
-      await pollIntroStatus(showId, { token, silent, initialStatus: res });
-      return;
-    }
-
-    applyShowIntroResponse(res);
-    notifyScanResult(res, { silent });
-  } catch (err) {
-    if (err.status === 401 && state.authEnabled) return;
-    if (!isScanCancelled(token, showId)) {
-      refreshIntroUI();
-      if (!silent) showToast(`Intro detection failed: ${err.message}`);
-    }
-  } finally {
-    if (token === state.introScanToken) {
-      setScanningState(false);
-      refreshIntroUI();
-    }
-  }
+  updateEpisodeInState(uiPatch);
 }
 
 async function saveManualIntro() {
@@ -362,11 +260,15 @@ async function saveManualIntro() {
   }
 
   try {
-    const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
-      method: "PATCH",
-      body: JSON.stringify({ intro_start_sec: startSec, intro_end_sec: endSec }),
-    });
-    updateEpisodeInState(res.episode);
+    if (state.e2eeEnabled) {
+      await persistVaultIntroChange(ep, { startSec, endSec });
+    } else {
+      const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
+        method: "PATCH",
+        body: JSON.stringify({ intro_start_sec: startSec, intro_end_sec: endSec }),
+      });
+      updateEpisodeInState(res.episode);
+    }
     refreshIntroUI();
     callbacks.onIntroUpdated();
     showToast(`Saved intro: ${formatTime(startSec)} – ${formatTime(endSec)}`, "success");
@@ -450,11 +352,15 @@ export function initIntro(hooks = {}) {
     const ep = state.currentEpisode;
     if (!ep) return;
     try {
-      const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
-        method: "PATCH",
-        body: JSON.stringify({ clear: true }),
-      });
-      updateEpisodeInState(res.episode);
+      if (state.e2eeEnabled) {
+        await persistVaultIntroChange(ep, null);
+      } else {
+        const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
+          method: "PATCH",
+          body: JSON.stringify({ clear: true }),
+        });
+        updateEpisodeInState(res.episode);
+      }
       introEditorBar?.classList.add("hidden");
       refreshIntroUI();
       callbacks.onIntroUpdated();

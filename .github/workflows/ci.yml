@@ -21,7 +21,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test-and-build:
     name: Test & Build (${{ matrix.os }})
@@ -46,6 +46,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run unit and integration tests
         if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --verbose
+        run: cargo test --workspace --verbose
       - name: Build release binaries (${{ matrix.target }})
         run: cargo build --release --bins --target ${{ matrix.target }}

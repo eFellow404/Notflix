@@ -1,3 +1,5 @@
+// Watch-view player facade: show/episode lifecycle, autoplay countdown, video events, and actions.
+
 import {
   api,
   byId,
@@ -13,7 +15,6 @@ import {
   getEpisodeById,
   setLinkedList,
   state,
-  updateEpisodeInState,
 } from "./state.js";
 import {
   hideSkipIntro,
@@ -26,21 +27,14 @@ import { renderSeasonSidebar, resetSidebarFilters } from "./sidebar.js";
 import {
   clearVideoSubtitles,
   initPlayerTracks,
-  loadEpisodeTracks,
-  loadOfflineSubtitleTracks,
   startRemuxStream,
   syncSubtitleTrackModes,
   updateAudioButtonUI,
 } from "./player-tracks.js";
 import {
   buildOfflineShowData,
-  cancelOfflineDownload,
   getDownloadStatus,
-  isEpisodeOffline,
-  openOfflineModal,
-  resolveOfflinePlaybackSource,
-  saveEpisodeOffline,
-  saveOfflineProgressLocal,
+  toggleEpisodeOfflineAction,
   triggerFileDownload,
 } from "./offline.js";
 import {
@@ -53,13 +47,21 @@ import {
   updateTimeAndSeekUI,
   updateTransportStateUI,
 } from "./player-controls.js";
+import { clearHoverPreview, updatePreviewDuration } from "./player-preview.js";
 import {
-  clearHoverPreview,
-  resetPreviewForEpisode,
-  updatePreviewDuration,
-} from "./player-preview.js";
+  attachEpisodeMediaSource,
+  invalidateEpisodeLoadToken,
+  nextEpisodeLoadToken,
+  revokeActiveOfflineUrls,
+} from "./player-source.js";
+import {
+  fireBackgroundProgressSave,
+  saveCurrentProgress,
+  snapshotProgressPayload,
+} from "./player-progress.js";
+import { buildVaultShowData, setVaultCurrentEpisode } from "./vault-api.js";
 
-export { updatePlayerControlsUI };
+export { saveCurrentProgress, updatePlayerControlsUI };
 
 let callbacks = {
   onBackToLibrary: async () => {},
@@ -70,14 +72,34 @@ let callbacks = {
 
 let dom = null;
 let returningToLibrary = false;
-let episodeLoadToken = 0;
 
-function revokeActiveOfflineUrls() {
-  if (state.activeOfflineObjectUrl) {
-    URL.revokeObjectURL(state.activeOfflineObjectUrl);
-    state.activeOfflineObjectUrl = null;
+function getDom() {
+  if (!dom) {
+    dom = {
+      video: byId("videoPlayer"),
+      libraryView: byId("libraryView"),
+      watchView: byId("watchView"),
+      upNextCard: byId("upNextCard"),
+      upNextLabel: byId("upNextLabel"),
+      upNextTitle: byId("upNextTitle"),
+      quickNextTitle: byId("quickNextTitle"),
+      prevEpBtn: byId("prevEpBtn"),
+      nextEpBtn: byId("nextEpBtn"),
+      watchShowLink: byId("watchShowLink"),
+      watchEpCode: byId("watchEpCode"),
+      watchEpTitle: byId("watchEpTitle"),
+      stageShowTitle: byId("stageShowTitle"),
+      stageEpTitle: byId("stageEpTitle"),
+      toggleShortcutsBtn: byId("toggleShortcutsBtn"),
+      playerSpinner: byId("playerSpinner"),
+      playerErrorBanner: byId("playerErrorBanner"),
+      playerErrorMsg: byId("playerErrorMsg"),
+    };
   }
+  return dom;
 }
+
+const isMovieMode = () => state.activeShow?.media_type === "movie";
 
 export function updateCurrentEpisodeOfflineUI() {
   const btn = byId("offlineEpBtn");
@@ -113,35 +135,6 @@ export function updateCurrentEpisodeOfflineUI() {
     dlBtn.classList.toggle("hidden", state.offlineMode && status?.state !== "saved");
   }
 }
-
-function getDom() {
-  if (!dom) {
-    dom = {
-      video: byId("videoPlayer"),
-      libraryView: byId("libraryView"),
-      watchView: byId("watchView"),
-      upNextCard: byId("upNextCard"),
-      upNextLabel: byId("upNextLabel"),
-      upNextTitle: byId("upNextTitle"),
-      quickNextTitle: byId("quickNextTitle"),
-      prevEpBtn: byId("prevEpBtn"),
-      nextEpBtn: byId("nextEpBtn"),
-      watchShowLink: byId("watchShowLink"),
-      watchEpCode: byId("watchEpCode"),
-      watchEpTitle: byId("watchEpTitle"),
-      stageShowTitle: byId("stageShowTitle"),
-      stageEpTitle: byId("stageEpTitle"),
-      episodeList: byId("episodeList"),
-      toggleShortcutsBtn: byId("toggleShortcutsBtn"),
-      playerSpinner: byId("playerSpinner"),
-      playerErrorBanner: byId("playerErrorBanner"),
-      playerErrorMsg: byId("playerErrorMsg"),
-    };
-  }
-  return dom;
-}
-
-const isMovieMode = () => state.activeShow?.media_type === "movie";
 
 export function seekToTime(targetSec, { autoPlay = null } = {}) {
   const { video } = getDom();
@@ -230,7 +223,7 @@ export function refreshCurrentLinksUI() {
 export function loadEpisode(episode, { autoPlay = true } = {}) {
   cancelAutoplayCountdown();
   revokeActiveOfflineUrls();
-  const loadToken = ++episodeLoadToken;
+  const loadToken = nextEpisodeLoadToken();
   const canonical = getEpisodeById(episode.id) || episode;
   let startAt = 0;
   if (canonical.position_sec > 1) {
@@ -285,45 +278,7 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
   }
 
   refreshCurrentLinksUI();
-
-  const attachNetworkSource = () => {
-    if (video) {
-      video.pause();
-      video.src = `/api/episodes/${encodePath(canonical.id)}/stream`;
-      video.load();
-    }
-    loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
-    resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
-  };
-
-  if (isEpisodeOffline(canonical.id)) {
-    if (video) video.pause();
-    clearHoverPreview();
-    void (async () => {
-      const offlineSrc = await resolveOfflinePlaybackSource(canonical.id);
-      if (loadToken !== episodeLoadToken || state.currentEpisode?.id !== canonical.id) {
-        if (offlineSrc?.isObjectUrl) URL.revokeObjectURL(offlineSrc.url);
-        return;
-      }
-      if (offlineSrc && video) {
-        state.activeOfflineObjectUrl = offlineSrc.isObjectUrl ? offlineSrc.url : null;
-        video.src = offlineSrc.url;
-        video.load();
-        if (state.offlineMode) {
-          loadOfflineSubtitleTracks(offlineSrc.subtitles);
-        } else {
-          loadEpisodeTracks(canonical.id, ++state.tracksRequestToken);
-          resetPreviewForEpisode(canonical, canonical.duration_sec || 0);
-        }
-      } else if (!state.offlineMode) {
-        attachNetworkSource();
-      } else {
-        onVideoError();
-      }
-    })();
-  } else {
-    attachNetworkSource();
-  }
+  attachEpisodeMediaSource(video, canonical, loadToken, { onError: onVideoError });
 
   if (isMovie) {
     hideSkipIntro();
@@ -340,7 +295,9 @@ export async function openShow(showId, opts = {}) {
     const encodedId = encodePath(showId);
     const data = state.offlineMode
       ? await buildOfflineShowData(showId)
-      : await api(`/api/shows/${encodedId}?autosync=1`);
+      : state.e2eeEnabled
+        ? await buildVaultShowData(showId)
+        : await api(`/api/shows/${encodedId}?autosync=1`);
     state.activeShow = data.show;
     setLinkedList(data.linked_list);
 
@@ -366,9 +323,14 @@ export async function openShow(showId, opts = {}) {
       showToast(`Folder updated: +${data.diff.added} / -${data.diff.removed} files`, "success");
     }
 
-    if (!state.offlineMode && opts.advanceNextImmediately && !isMovie) {
+    if (!state.offlineMode && !state.e2eeEnabled && opts.advanceNextImmediately && !isMovie) {
       const nextData = await api(`/api/shows/${encodedId}/next`, { method: "POST", body: "{}" });
       setLinkedList(nextData.linked_list);
+    } else if (state.e2eeEnabled && !state.offlineMode && opts.advanceNextImmediately && !isMovie) {
+      const curEp = getEpisodeById(state.linkedList.current_id);
+      if (curEp?.next_id) {
+        state.linkedList.current_id = curEp.next_id;
+      }
     }
 
     const current =
@@ -384,9 +346,8 @@ export async function openShow(showId, opts = {}) {
     state.activeGroupKey = findGroupKeyForEpisode(state.episodeGroups, current.id);
     loadEpisode(current, { autoPlay: Boolean(opts.autoPlay) });
 
-    // Sync with any active server-side intro scan or start one for unscanned multi-episode shows
     const eps = state.linkedList.episodes || [];
-    if (!state.offlineMode && !isMovie && eps.length >= 2) {
+    if (!state.offlineMode && !state.e2eeEnabled && !isMovie && eps.length >= 2) {
       syncIntroScanStatus(state.activeShow.id);
     }
   } catch (err) {
@@ -395,108 +356,12 @@ export async function openShow(showId, opts = {}) {
   }
 }
 
-/* ==================== PROGRESS SAVING & NAVIGATION ==================== */
-
-function snapshotProgressPayload(watched = null) {
-  const ep = state.currentEpisode;
-  if (!ep) return null;
-  const { video } = getDom();
-  const pos = getEffectiveTime(video);
-  const dur = getEffectiveDuration(video);
-  const payload = {
-    position_sec: Math.max(0, Number.isFinite(pos) ? pos : ep.position_sec),
-    duration_sec: dur > 0 ? dur : null,
-  };
-  if (watched !== null) payload.watched = watched;
-  return {
-    epId: ep.id,
-    endpoint: `/api/episodes/${encodePath(ep.id)}/progress`,
-    payload,
-  };
-}
-
-function fireBackgroundProgressSave(snapshot) {
-  if (!snapshot) return null;
-  state.lastSavedAt = Date.now();
-  if (state.offlineMode) {
-    return saveOfflineProgressLocal(snapshot.epId, snapshot.payload).catch(() => null);
-  }
-  const body = JSON.stringify(snapshot.payload);
-  if (navigator.sendBeacon) {
-    const sent = navigator.sendBeacon(
-      snapshot.endpoint,
-      new Blob([body], { type: "application/json" })
-    );
-    if (sent) return null;
-  }
-  return api(snapshot.endpoint, {
-    method: "PATCH",
-    body,
-    keepalive: true,
-  }).catch(() => {});
-}
-
-export async function saveCurrentProgress({ immediate = false, watched = null, useBeacon = false } = {}) {
-  const snapshot = snapshotProgressPayload(watched);
-  if (!snapshot) return;
-  const now = Date.now();
-  if (!immediate && now - state.lastSavedAt < 4500) return;
-
-  state.lastSavedAt = now;
-
-  if (state.offlineMode || isEpisodeOffline(snapshot.epId)) {
-    const updatedLocal = await saveOfflineProgressLocal(snapshot.epId, snapshot.payload).catch(
-      () => null
-    );
-    if (state.offlineMode) {
-      if (updatedLocal) {
-        updateEpisodeInState(updatedLocal);
-        const bar = getDom().episodeList?.querySelector(
-          `[data-ep-progress="${CSS.escape(String(updatedLocal.id))}"]`
-        );
-        if (bar) {
-          bar.style.width = `${updatedLocal.progress_percent}%`;
-          bar.classList.toggle("complete", Boolean(updatedLocal.watched));
-        }
-      }
-      return;
-    }
-  }
-
-  if (useBeacon && navigator.sendBeacon) {
-    navigator.sendBeacon(
-      snapshot.endpoint,
-      new Blob([JSON.stringify(snapshot.payload)], { type: "application/json" })
-    );
-    return;
-  }
-
-  try {
-    const res = await api(snapshot.endpoint, {
-      method: "PATCH",
-      body: JSON.stringify(snapshot.payload),
-    });
-    const updated = res.episode;
-    updateEpisodeInState(updated);
-
-    const bar = getDom().episodeList?.querySelector(
-      `[data-ep-progress="${CSS.escape(String(updated.id))}"]`
-    );
-    if (bar) {
-      bar.style.width = `${updated.progress_percent}%`;
-      bar.classList.toggle("complete", Boolean(updated.watched));
-    }
-  } catch {
-    // Non-fatal during periodic saves
-  }
-}
-
 async function stepEpisode(direction) {
   if (!state.activeShow) return;
   cancelAutoplayCountdown();
   await saveCurrentProgress({ immediate: true });
   const isNext = direction === "next";
-  if (state.offlineMode) {
+  if (state.offlineMode || state.e2eeEnabled) {
     const targetId = isNext ? state.currentEpisode?.next_id : state.currentEpisode?.prev_id;
     const target = getEpisodeById(targetId);
     if (!target) {
@@ -506,6 +371,9 @@ async function stepEpisode(direction) {
       return;
     }
     if (state.linkedList) state.linkedList.current_id = target.id;
+    if (state.e2eeEnabled && !state.offlineMode && state.activeShow?.id) {
+      void setVaultCurrentEpisode(state.activeShow.id, target.id).catch(() => {});
+    }
     loadEpisode(target, { autoPlay: true });
     return;
   }
@@ -531,7 +399,7 @@ const goNextEpisode = () => stepEpisode("next");
 const goPrevEpisode = () => stepEpisode("prev");
 
 function teardownWatchView({ clearSrc = false } = {}) {
-  episodeLoadToken += 1;
+  invalidateEpisodeLoadToken();
   cancelAutoplayCountdown();
   clearControlsTimers();
   clearHoverPreview();
@@ -687,9 +555,11 @@ function onVideoError() {
   playerErrorBanner.classList.remove("hidden");
   playerErrorMsg.textContent =
     "Your browser could not natively decode this video's codec (common with raw .vob, .avi, or AC3 audio). " +
-    (state.ffmpegAvailable
-      ? "Click Fix Audio (Remux) to stream browser-compatible audio."
-      : "Convert or remux to H.264/AAC .mp4 for direct browser playback.");
+    (state.e2eeEnabled
+      ? "Convert or remux to H.264/AAC .mp4 before uploading for zero-knowledge browser playback."
+      : state.ffmpegAvailable
+        ? "Click Fix Audio (Remux) to stream browser-compatible audio."
+        : "Convert or remux to H.264/AAC .mp4 for direct browser playback.");
 }
 
 function saveProgressBeacon() {
@@ -737,16 +607,7 @@ function bindVideoEvents() {
 
 export function handleOfflineEpisodeButtonClick() {
   const ep = state.currentEpisode;
-  if (!ep) return;
-  const status = getDownloadStatus(ep.id);
-  if (status?.state === "downloading" || status?.state === "queued") {
-    cancelOfflineDownload(ep.id);
-    showToast("Offline download canceled.");
-  } else if (status?.state === "saved") {
-    openOfflineModal();
-  } else {
-    saveEpisodeOffline(ep, state.activeShow);
-  }
+  if (ep) toggleEpisodeOfflineAction(ep, state.activeShow);
 }
 
 export function handleDownloadFileButtonClick() {

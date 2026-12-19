@@ -6,9 +6,10 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 
 ## 1. Architecture & Tech Stack
 
-- **Language & MSRV**: Rust 2021 edition, **MSRV 1.80** (`Cargo.toml`). Avoid post-1.80 std APIs (e.g., `Option::is_none_or`). **Zero `unsafe` code** across `src/`.
-- **Backend**: `axum 0.8` + `tokio` async HTTP server, bundled SQLite via `rusqlite` (WAL mode, no system SQLite needed), pure-Rust TLS client via `ureq` (`rustls` + `webpki-roots`), Argon2id (`argon2`) password/passcode hashing, `fs4` disk-space checks.
-- **Frontend**: Vanilla HTML/CSS/ES modules in `static/`, embedded directly into both release binaries via `rust-embed` (with `--static-dir ./static` override for live dev). Zero JS build step or npm dependencies.
+- **Language & MSRV**: Rust 2021 edition, **MSRV 1.80** (`Cargo.toml`). Avoid post-1.80 std APIs (e.g., `Option::is_none_or`). **Zero `unsafe` code** across `src/` and `crates/`.
+- **Workspace Layout**: Root crate (`notflix` & `notflix-server`) + `crates/notflix-core` (pure-Rust, zero-OS-I/O media intelligence, chapters, audio codec inspection, subtitles, intro/outro FFT/Chroma/visual engine, poster matching) + `crates/notflix-wasm` (post-quantum E2EE crypto + media intelligence `wasm-bindgen` bindings, built via `scripts/build-wasm.sh` into `static/wasm/`).
+- **Backend**: `axum 0.8` + `tokio` async HTTP server, bundled SQLite via `rusqlite` (WAL mode, no system SQLite needed), pure-Rust TLS client via `ureq` (`rustls` + `webpki-roots`), Argon2id (`argon2`) password/passcode hashing, `base64`, `fs4` disk-space checks.
+- **Frontend**: Vanilla HTML/CSS/ES modules in `static/`, embedded directly into both release binaries via `rust-embed` (with `--static-dir ./static` override for live dev), including `static/wasm/notflix_wasm_bg.wasm` and embedded single-threaded `@ffmpeg/core@0.12.6` (`static/wasm/ffmpeg/ffmpeg-core.{js,wasm}`). Zero JS build step or npm dependencies.
 - **Cross-Platform**: Builds natively and passes CI on **Linux** (`x86_64` & `aarch64` server), **macOS** (`aarch64` & `x86_64`), and **Windows** (`x86_64-pc-windows-msvc`).
 - **Build Metadata**: `build.rs` embeds 7-char `NOTFLIX_BUILD_SHA` (from `GITHUB_SHA` or `git rev-parse --short=7 HEAD`, fallback `"dev"`) exposed as `notflix::BUILD_SHA`.
 
@@ -19,20 +20,23 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 | `build.rs` | Embeds `NOTFLIX_BUILD_SHA` at compile time |
 | `src/lib.rs` | Crate exports (`VERSION`, `BUILD_SHA`, `open_browser`, `strip_windows_verbatim_prefix`) |
 | `src/main.rs` | Local `notflix` CLI (`clap`), `.old` artifact cleanup, startup auto-update + seamless self-relaunch, shared `init_tracing`/`init_ffmpeg_manager` helpers, proactive background processor (`NOTFLIX_BACKGROUND_SCAN=0` to disable), auto-open browser, Axum bootstrap *(keep local parity)* |
-| `src/bin/notflix-server.rs` | Dedicated headless multi-user `notflix-server` CLI (`--host`, `--port`, `--media-root`, `--db`, `--signup-passcode`, `--min-free-gb`, `--default-quota-gb`, `--trust-proxy`, plus `user` & `passcode` admin subcommands) |
+| `crates/notflix-core/` | Pure-Rust, zero-OS-I/O shared crate: `chapters` (MKV/MP4 `Read + Seek` + `audio_codec.rs`), `intelligence` (`RelativeFileEntry`, `analyze_and_order_relative_paths`), `subtitles/{mod,matching,vtt}.rs` (SRT→VTT, tags, relative matching), `intro_detector` (`audio_core/{mod,fft}.rs`, `visual_core.rs`, `matching/{mod,primitives,pairwise,consensus,consensus_align,template}.rs`, `refine_core.rs`, `season_orchestrator.rs`), `poster_match/{mod,query,similarity,providers,tests}.rs` |
+| `crates/notflix-wasm/` | `wasm-bindgen =0.2.100` crate (`src/{lib,crypto,media,tests}.rs`) exporting hybrid `ML-KEM-1024 + X25519` KEM, `HKDF-SHA-512`, `Argon2id` split-KDF, `zeroize`, and `notflix-core` media intelligence exports |
+| `scripts/build-wasm.sh` | Builds `crates/notflix-wasm` for `wasm32-unknown-unknown` and outputs `static/wasm/notflix_wasm.{js,bg.wasm}` |
+| `src/bin/notflix-server.rs` | Dedicated headless multi-user zero-knowledge E2EE `notflix-server` CLI (`--host`, `--port`, `--media-root`, `--db`, `--signup-passcode`, `--min-free-gb`, `--default-quota-gb`, `--trust-proxy`, plus `user list\|delete` & `passcode set\|disable` — no `user add`/`passwd`) |
 | `src/util.rs` | Path canonicalization, Windows `\\?\` stripping, `~` expansion, timeout-safe subprocess runner, cross-platform `open_browser` |
 | `src/error.rs` | `NotflixError` & HTTP JSON error mapping (`400`, `401`, `403`, `404`, `409`, `413`, `429`, `500`, `507`) |
 | `src/intelligence/` | Recursive folder scanner & DVD-rip episode sorter (`mod.rs`, `patterns.rs`, `consensus.rs`) |
-| `src/linked_list.rs` | Arena-backed `EpisodeLinkedList` doubly linked list (`head`, `tail`, `current`, `prev`/`next`, `free_list` $O(1)$ reuse) |
-| `src/storage/` | SQLite WAL persistence (`mod.rs`, `schema.rs`, `users.rs`, `uploads.rs`, `shows.rs`, `episodes.rs`, `history.rs`): non-destructive `ALTER TABLE` migrations, multi-user accounts/sessions/passcodes, `UserScope` per-user watch state & visibility filtering, upload sessions, lock-free rescanning, portable JSON export/import |
-| `src/ffmpeg_bin.rs` | Managed `ffmpeg`/`ffprobe` resolution (`NOTFLIX_FFMPEG_PATH`/`NOTFLIX_FFPROBE_PATH` → `PATH` → `<db_dir>/bin`), background first-run downloader with ELF/Mach-O/PE magic-byte validation, atomic `.part` staging, and offline-safe status tracking |
+| `src/linked_list/` | Arena-backed `EpisodeLinkedList` doubly linked list (`mod.rs`, `node.rs`, `iter.rs`, `tests.rs` — `head`, `tail`, `current`, `prev`/`next`, `free_list` $O(1)$ reuse) |
+| `src/storage/` | SQLite WAL persistence (`mod.rs`, `schema/{mod,ddl,mappers,linked_list_io}.rs`, `users/{mod,accounts,e2ee,sessions}.rs`, `uploads.rs`, `vault/{mod,uploads,items,keys_state}.rs`, `shows/{mod,sync}.rs`, `episodes/{mod,state}.rs`, `history.rs`): non-destructive `ALTER TABLE` migrations, multi-user accounts/sessions/passcodes, E2EE key bundles & opaque vault tables, `UserScope` per-user watch state & visibility filtering, lock-free rescanning, portable JSON export/import |
+| `src/ffmpeg_bin/` | Managed `ffmpeg`/`ffprobe` resolution (`mod.rs`, `resolve.rs`, `download.rs`, `manager.rs`): `NOTFLIX_FFMPEG_PATH`/`NOTFLIX_FFPROBE_PATH` → `PATH` → `<db_dir>/bin`, background first-run downloader with ELF/Mach-O/PE magic-byte validation, atomic `.part` staging, and offline-safe status tracking |
 | `src/media/` | Media delivery & inspection (`mod.rs`, `streaming.rs`, `probe.rs`, `artwork.rs`, `poster.rs`, `preview.rs`): HTTP 206 byte-range streaming (256 KiB chunks), `ffprobe` audio stream probing, on-the-fly `ffmpeg` fMP4 audio remuxing, local show posters + automatic TVMaze/iTunes online poster fetching (`<db_dir>/thumbs/posters/` cache + `ffmpeg` frame fallback), episode thumbnails, seek-bar hover frame previews & `240×135` storyboard sprites |
 | `src/subtitles.rs` | `.srt`/`.vtt` discovery (same folder + `Subs/`/`Subtitles/` + nested stem folders), language/tag parsing, pure-Rust SRT→WebVTT conversion (UTF-8 & Latin-1) |
 | `src/chapters/` | Pure-Rust MKV (EBML) and MP4 (`chpl`/`trak`) chapter parser + intro & outro classifiers (`mod.rs`, `mkv.rs`, `mp4.rs`) |
-| `src/intro_detector/` | Server-side intro & outro fingerprinting (`mod.rs`, `pipeline.rs`, `audio.rs`, `visual.rs`, `refine.rs`, `matching/{mod,pairwise,consensus,template}.rs`): per-season grouping, Radix-2 FFT 8 kHz / 0.5s 24-band spectral + 12-bin Chroma + CMN + windowed matching, keyframe-only (`-skip_frame nokey`) `ffmpeg` `16×12` RGB24 visual fallback, ±1.5s silence-dip & subtitle boundary snapping, 5s block discovery, consensus boundary refinement, `IntroTemplate` extrapolation, and reference-sampled outro matching |
-| `src/updater/` | Dual-mode offline-safe updater (`mod.rs`, `backup.rs`, `git.rs`, `release.rs`, `startup.rs`): Git fast-forward & GitHub Releases updaters, WAL-safe SQLite backups, magic-byte validation, atomic swap & `.old` cleanup |
-| `src/server/` | Modular Axum router (`mod.rs`, `auth.rs`, `uploads.rs`, `shows.rs`, `intros.rs`, `episodes.rs`, `assets.rs`, `system.rs`, `worker.rs`) |
-| `static/` | Embedded web UI & PWA (`index.html`, `styles.css`, `app.js`, `manifest.json`, `sw.js`, `icon.svg`, `js/{state,utils,auth,upload,library,library-modals,offline,sidebar,seasons,player,player-tracks,player-controls,player-preview,intro,updater}.js` — responsive mobile/touch cinema UI, IndexedDB + Cache Storage offline downloads, and Service Worker `206` range playback) |
+| `src/intro_detector/` | Server-side intro & outro fingerprinting (`mod.rs`, `pipeline/{mod,common,intros,outros}.rs`, `audio.rs`, `visual.rs`, `refine.rs`): per-season grouping, Radix-2 FFT 8 kHz / 0.5s 24-band spectral + 12-bin Chroma + CMN + windowed matching, keyframe-only (`-skip_frame nokey`) `ffmpeg` `16×12` RGB24 visual fallback, ±1.5s silence-dip & subtitle boundary snapping, consensus boundary refinement, `IntroTemplate` extrapolation, and reference-sampled outro matching |
+| `src/updater/` | Dual-mode offline-safe updater (`mod.rs`, `backup.rs`, `git/{mod,repo}.rs`, `release/{mod,install}.rs`, `startup.rs`): Git fast-forward & GitHub Releases updaters, WAL-safe SQLite backups, magic-byte validation, atomic swap & `.old` cleanup |
+| `src/server/` | Modular Axum router (`mod.rs`, `router.rs`, `http.rs`, `upload_common.rs`, `auth/{mod,handlers,admin}.rs`, `uploads/{mod,paths,handlers}.rs`, `vault/{mod,uploads,items,state_stream}.rs`, `shows/{mod,browse,navigation}.rs`, `intros/{mod,manager,worker}.rs`, `episodes/{mod,previews,streaming}.rs`, `assets.rs`, `system.rs`, `worker.rs`): mounts `/api/vault/*` and unmounts plaintext media routes when `e2ee_enabled` is `true` |
+| `static/` | Embedded web UI, PWA & WASM (`index.html`, `css/{tokens,base,library,player,sidebar,modals,auth,mobile}.css`, `app.js`, `manifest.json`, `sw.js`, `icon.svg`, `wasm/{notflix_wasm.js,notflix_wasm_bg.wasm,ffmpeg/ffmpeg-core.{js,wasm}}`, flat `js/` domain modules + sub-modules for `auth*`, `upload*`, `vault*`, `crypto*`, `wasm-worker`, `client-media*`, `client-remux`, `library*`, `offline*`, `sidebar*`, `seasons`, `player*`, `intro*`, `state`, `utils`, `updater`) |
 
 ---
 
@@ -80,11 +84,13 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 - `notflix` checks Git fast-forwards or GitHub Releases on startup (offline-safe, WAL-safe SQLite backups in `<db_dir>/backups/`, magic-byte checks, atomic swap + `.old` cleanup + seamless self-relaunch with `NOTFLIX_SKIP_AUTO_UPDATE=1`).
 - `FfmpegManager` resolves `NOTFLIX_FFMPEG_PATH` / `NOTFLIX_FFPROBE_PATH` → `PATH` → `<db_dir>/bin` (`NOTFLIX_FFMPEG_DIR`), downloading missing platform binaries asynchronously in the background with magic-byte validation and `.part.` cleanup.
 
-### I. Multi-User Server (`notflix-server`) & Browser Uploads (`src/bin/notflix-server.rs`, `src/server/{auth,uploads}.rs`, `src/storage/{users,uploads}.rs`)
-- Dedicated headless server executable sharing the core library and embedded UI (identical UI parity once signed in: `#updateBtn` slot → account pill, `+ Add TV Folder` slot → `+ Add Media`).
-- Argon2id password & invite-passcode hashing, SHA-256-hashed 30-day `HttpOnly; SameSite=Lax` cookies (auto-`Secure` behind TLS/`--trust-proxy`), and sliding-window IP rate limiting (8 failed attempts / 5 min).
-- Per-user watch state (`user_show_state`, `user_episode_state`), `media_type` (`"tv"` | `"movie"`), and `visibility` (`"shared"` default | `"private"`), with owner/admin authorization on mutations and `--media-root` jailing on `/api/fs/browse` and `POST /api/shows`.
-- Resumable 4 MiB chunked browser uploads (`<media-root>/.uploads/*.part`) with extension/traversal sanitization, per-user storage quotas (`413`), free disk floor (`507` via `fs4`), and disk cleanup on managed-upload delete.
+### I. Multi-User Zero-Knowledge E2EE Server (`notflix-server`) & Browser Uploads (`src/bin/notflix-server.rs`, `src/server/{auth,vault}.rs`, `src/storage/{users,vault}.rs`)
+- Dedicated headless server executable with **mandatory hybrid post-quantum E2EE** (`ServerConfig::e2ee_enabled = true`; local `notflix` stays `false` and plaintext).
+- **Cryptography (`crates/notflix-wasm`, `static/js/crypto.js`)**: Argon2id split-KDF derives separate `auth_secret` (sent to server for Argon2id verification) and `master_key` (never leaves browser). Per-user identity keypair combines `ML-KEM-1024 + X25519` (`HKDF-SHA-512`), encrypted at rest with `master_key` (`encrypted_private_key`, AAD `"notflix-privkey-v1"`). Media blobs use `NFV1` 1 MiB chunked AES-256-GCM (64B header, per-chunk nonce XOR, AAD `"NFV1" || blob_id || chunk_idx || is_final`); metadata/state use `notflix-meta-v1` and `notflix-state-v1` AADs; item keys are wrapped per recipient via hybrid KEM (`notflix-wrap-v1` / `notflix-itemkey-v1`). All binary API fields use unpadded base64url.
+- **Strict Zero-Recovery Policy**: No recovery key, no admin password reset (`403`), no CLI `user add`/`user passwd`; signup passcode is burned if omitted/blank on first setup; forgotten password = permanent data loss. Server refuses startup if `has_legacy_plaintext_data()` is true.
+- **Opaque Vault & Client-Side Media Pipeline**: Server stores only opaque ciphertext in `vault_items`, `vault_blobs`, `vault_item_keys`, `vault_user_state`, `vault_upload_sessions`, and `<media-root>/vault/`. Plaintext `/api/fs/browse`, `/api/library/*`, `/api/shows*`, `/api/episodes*`, `/api/uploads*` are **unmounted (`404`)** when `e2ee_enabled` is `true`. `notflix-server` skips native `ffmpeg` auto-download and background scanning; all intro/outro detection, sorting, subtitle conversion, audio codec probing, fuzzy poster search, thumbnails, storyboards, and audio remuxing run in the browser via `notflix-wasm` and embedded single-threaded `@ffmpeg/core@0.12.6` (`static/wasm/ffmpeg/`).
+- **SW Streaming Decryption**: `static/sw.js` holds E2EE blob keys in RAM only (`SET_E2EE_KEY` / `REMOVE_E2EE_KEY` / `CLEAR_E2EE_KEYS`) and serves HTTP `206` decrypted playback from `/e2ee-media/<blobId>` (backing store: Cache Storage `/offline-media/<blobId>` or `/api/vault/blobs/<blobId>/stream`).
+- **Hardening**: SHA-256-hashed 30-day `HttpOnly; SameSite=Lax` cookies (auto-`Secure` behind TLS/`--trust-proxy`), sliding-window IP rate limiting (8 failed attempts / 5 min), per-user storage quotas (`413`), and free disk floor (`507` via `fs4`).
 
 ---
 
@@ -119,7 +125,7 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 | `--trust-proxy` | `false` | Honor `X-Forwarded-Proto`, `Forwarded`, `X-Forwarded-For` |
 | `--static-dir <DIR>` | *(embedded)* | Serve `static/` from disk |
 | `--quiet` / `--no-ffmpeg-download` | `false` | Suppress logs / skip `ffmpeg` download |
-| `user add\|list\|passwd\|delete` | — | Headless account CRUD (`--password`, `--admin`, `--quota-gb`) |
+| `user list\|delete` | — | Headless account list/delete (`user add` & `user passwd` removed under zero-recovery E2EE) |
 | `passcode set <CODE> \| disable` | — | Manage shared signup invite passcode |
 
 ### Environment Variables
@@ -148,13 +154,14 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 
 | Domain | Routes | Notes |
 | --- | --- | --- |
-| **System & Updates** | `GET /api/health`<br>`GET /api/update/status`, `POST /api/update/check`, `POST /api/update/apply` | Health includes `auth_enabled` & `ffmpeg_*`; update routes require admin in server mode |
-| **Auth & Admin** | `GET /api/auth/status`, `POST /api/auth/setup`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/password`<br>`GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `GET/PUT /api/admin/settings` | Cookie `notflix_session` + `Bearer` fallback; admin routes `404` when `!auth_enabled` |
-| **Chunked Uploads** | `POST /api/uploads/init`, `PUT /api/uploads/{id}/chunk?offset=<bytes>`, `POST /api/uploads/{id}/complete`, `POST /api/uploads/finalize`, `DELETE /api/uploads/{id}` | Mounted only when `auth_enabled && media_root.is_some()` (10 MiB chunk body cap) |
-| **Library & Shows** | `GET /api/fs/browse?path=...`<br>`GET /api/library/export`, `POST /api/library/import`<br>`GET/POST /api/shows`, `GET/PATCH/POST/DELETE /api/shows/{id}`, `GET /api/shows/{id}/poster`<br>`POST /api/shows/{id}/rescan`, `POST /api/shows/{id}/next`, `POST /api/shows/{id}/prev`, `POST /api/shows/{id}/select`, `POST /api/shows/{id}/reorder`, `POST /api/shows/{id}/watched` | `/api/fs/browse` & `POST /api/shows` admin-only + jailed in `--media-root`; mutations gated by `can_manage_show` |
-| **Intros & Outros** | `POST /api/shows/{id}/detect-intros` (`{ force? }`)<br>`GET /api/shows/{id}/intro-status`<br>`PATCH/POST /api/episodes/{id}/intro` | Synchronous chapter fast-path or async `IntroJobManager` status polling |
-| **Episodes & Media** | `PATCH/POST /api/episodes/{id}/progress`<br>`GET /api/episodes/{id}/tracks`, `GET /api/episodes/{id}/subtitles/{index}` (`?download=1`)<br>`GET /api/episodes/{id}/thumbnail`, `GET /api/episodes/{id}/preview?t=<sec>`, `GET /api/episodes/{id}/storyboard?duration=<sec>`, `GET /api/episodes/{id}/storyboard/image`<br>`GET/HEAD /api/episodes/{id}/stream` (`?remux=1&start=<sec>&audio=<idx>`)<br>`GET/HEAD /api/episodes/{id}/download` (`?remux=1&audio=<idx>`) | All episode endpoints enforce `UserScope` visibility (`404` on hidden private items) |
-| **Static Assets & PWA** | `GET/HEAD /`, `GET/HEAD /sw.js`, `GET/HEAD /manifest.json`, `GET/HEAD /static/{*path}` | Embedded via `rust-embed` (or disk via `--static-dir`); `/sw.js` sets `Service-Worker-Allowed: /` |
+| **System & Updates** | `GET /api/health`<br>`GET /api/update/status`, `POST /api/update/check`, `POST /api/update/apply` | Health includes `auth_enabled`, `e2ee_enabled`, & `ffmpeg_*`; update routes require admin in server mode |
+| **Auth & Admin** | `GET /api/auth/status`, `GET /api/auth/kdf-params`, `POST /api/auth/setup`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/password`<br>`GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/{id}`, `GET/PUT /api/admin/settings` | Cookie `notflix_session` + `Bearer` fallback; admin routes `404` when `!auth_enabled`; `POST /api/admin/users` and password reset `403` in E2EE mode |
+| **E2EE Vault (`e2ee_enabled`)** | `GET /api/vault/users/keys`<br>`POST /api/vault/uploads/init`, `PUT /api/vault/uploads/{id}/chunk`, `POST /api/vault/uploads/{id}/complete`, `DELETE /api/vault/uploads/{id}`<br>`GET/POST /api/vault/items`, `GET /api/vault/items/missing-recipients`, `GET/PATCH/DELETE /api/vault/items/{id}`, `POST /api/vault/items/{id}/keys`<br>`GET/PUT/POST /api/vault/items/{id}/state`, `GET/HEAD /api/vault/blobs/{blob_id}/stream` | Mounted when `e2ee_enabled && media_root.is_some()`; unpadded base64url; `NFV1` header check, quota `413`, disk floor `507`; `POST /state` supports `sendBeacon` |
+| **Chunked Uploads (`!e2ee_enabled`)** | `POST /api/uploads/init`, `PUT /api/uploads/{id}/chunk?offset=<bytes>`, `POST /api/uploads/{id}/complete`, `POST /api/uploads/finalize`, `DELETE /api/uploads/{id}` | Mounted only when `auth_enabled && !e2ee_enabled && media_root.is_some()` (10 MiB chunk body cap) |
+| **Library & Shows (`!e2ee_enabled`)** | `GET /api/fs/browse?path=...`<br>`GET /api/library/export`, `POST /api/library/import`<br>`GET/POST /api/shows`, `GET/PATCH/POST/DELETE /api/shows/{id}`, `GET /api/shows/{id}/poster`<br>`POST /api/shows/{id}/rescan`, `POST /api/shows/{id}/next`, `POST /api/shows/{id}/prev`, `POST /api/shows/{id}/select`, `POST /api/shows/{id}/reorder`, `POST /api/shows/{id}/watched` | Unmounted (`404`) when `e2ee_enabled`; mutations gated by `can_manage_show` |
+| **Intros & Outros (`!e2ee_enabled`)** | `POST /api/shows/{id}/detect-intros` (`{ force? }`)<br>`GET /api/shows/{id}/intro-status`<br>`PATCH/POST /api/episodes/{id}/intro` | Unmounted (`404`) when `e2ee_enabled`; E2EE mode runs intro detection in browser WASM |
+| **Episodes & Media (`!e2ee_enabled`)** | `PATCH/POST /api/episodes/{id}/progress`<br>`GET /api/episodes/{id}/tracks`, `GET /api/episodes/{id}/subtitles/{index}` (`?download=1`)<br>`GET /api/episodes/{id}/thumbnail`, `GET /api/episodes/{id}/preview?t=<sec>`, `GET /api/episodes/{id}/storyboard?duration=<sec>`, `GET /api/episodes/{id}/storyboard/image`<br>`GET/HEAD /api/episodes/{id}/stream` (`?remux=1&start=<sec>&audio=<idx>`)<br>`GET/HEAD /api/episodes/{id}/download` (`?remux=1&audio=<idx>`) | Unmounted (`404`) when `e2ee_enabled` |
+| **Static Assets & PWA** | `GET/HEAD /`, `GET/HEAD /sw.js`, `GET/HEAD /manifest.json`, `GET/HEAD /static/{*path}` | Embedded via `rust-embed` (or disk via `--static-dir`); serves `.wasm` as `application/wasm`; `/sw.js` sets `Service-Worker-Allowed: /` |
 
 ---
 
@@ -166,10 +173,13 @@ Authoritative reference for AI agents and contributors working on **Notflix** �
 # JavaScript ES-module syntax check (Node 18+ requires stdin redirection)
 for f in static/app.js static/js/*.js; do node --input-type=module --check < "$f" || exit 1; done && node --check static/sw.js
 
-# Formatting, Clippy, and full Rust test suite
+# Formatting, Clippy, and full workspace test suite
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# Rebuild WASM module (requires wasm32-unknown-unknown + wasm-bindgen 0.2.100)
+./scripts/build-wasm.sh
 
 # Release build for both binaries (embeds static/ via rust-embed)
 cargo build --release --bins
@@ -181,7 +191,7 @@ cp ./target/release/notflix ./notflix
 - `intelligence.rs` — folder scanning, MakeMKV/VOB/SEE/Roman/natural ordering
 - `intro_detector.rs` — chapters, 8 kHz spectral+Chroma, `16×12` visual, silence/subtitle snapping, per-season grouping, matcher edge cases
 - `linked_list.rs` — arena doubly linked list invariants
-- `server.rs` & `server_multiuser.rs` — REST API, streaming, previews/storyboards, auth, quotas, chunked uploads, visibility isolation
+- `server.rs`, `server_multiuser.rs`, & `server_e2ee.rs` — REST API, streaming, previews/storyboards, auth, quotas, chunked uploads, visibility isolation, and zero-knowledge E2EE vault audits
 - `storage.rs` & `storage_users.rs` — SQLite migrations, multi-user watch isolation, rescan, export/import
 - `subtitles_media.rs` — SRT→VTT, posters, thumbnails, storyboard layout & cache validation
 - `updater.rs` — Git & GitHub Releases updaters, SQLite backups, offline safety

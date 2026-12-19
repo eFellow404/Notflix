@@ -38,6 +38,8 @@ fn static_mime_type(rel_path: &str) -> Option<&'static str> {
         Some("application/manifest+json; charset=utf-8")
     } else if ext.eq_ignore_ascii_case("json") {
         Some("application/json; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("wasm") {
+        Some("application/wasm")
     } else {
         None
     }

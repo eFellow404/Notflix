@@ -1,18 +1,19 @@
+// Cinema player transport controls, fullscreen lifecycle, and UI sync facade.
+
 import {
   ICONS,
   PLAYBACK_SPEEDS,
   byId,
   formatTime,
-  hasValidIntro,
-  hasValidOutro,
   onById,
   showToast,
   storageSet,
 } from "./utils.js";
 import { getEffectiveDuration, getEffectiveTime, state } from "./state.js";
-import { skipIntro, updateSkipIntroVisibility } from "./intro.js";
-import { hideHoverPreview, updateHoverPreview } from "./player-preview.js";
+import { updateSkipIntroVisibility } from "./intro.js";
 import { cycleAudioTrack, cycleSubtitles, startRemuxStream } from "./player-tracks.js";
+import { initPlayerSeek, resetSeekRect } from "./player-seek.js";
+import { clearTouchTimers, initPlayerShortcuts } from "./player-shortcuts.js";
 
 let controlHooks = {
   seekToTime: () => {},
@@ -38,18 +39,6 @@ let lastFsIconKey = "";
 let lastSpeedText = "";
 let lastAutoplay = null;
 
-let cachedSeekRect = null;
-let cachedTipHalfW = 136;
-let tipVisible = false;
-let lastHoverLabel = "";
-let lastHoverLeft = null;
-let lastHoverRatio = 0;
-let lastTouchTapAt = 0;
-let lastTouchTapZone = "";
-let singleTouchTapTimer = null;
-let touchRippleTimer = null;
-let lastTouchTapHandledAt = 0;
-
 function getDom() {
   if (!dom) {
     dom = {
@@ -59,8 +48,6 @@ function getDom() {
       seekBuffered: byId("seekBuffered"),
       seekProgress: byId("seekProgress"),
       seekThumb: byId("seekThumb"),
-      seekHoverTip: byId("seekHoverTip"),
-      seekHoverTime: byId("seekHoverTime"),
       ctrlPlayBtn: byId("ctrlPlayBtn"),
       ctrlTimeDisplay: byId("ctrlTimeDisplay"),
       ctrlVolumeSlider: byId("ctrlVolumeSlider"),
@@ -68,11 +55,7 @@ function getDom() {
       ctrlSpeedBtn: byId("ctrlSpeedBtn"),
       ctrlAutoplayBtn: byId("ctrlAutoplayBtn"),
       ctrlFullscreenBtn: byId("ctrlFullscreenBtn"),
-      playerTouchCenter: byId("playerTouchCenter"),
-      touchBackBtn: byId("touchBackBtn"),
       touchPlayBtn: byId("touchPlayBtn"),
-      touchFwdBtn: byId("touchFwdBtn"),
-      touchSeekRipple: byId("touchSeekRipple"),
       playerControls: byId("playerControls"),
       upNextCard: byId("upNextCard"),
       skipIntroOverlay: byId("skipIntroOverlay"),
@@ -137,28 +120,8 @@ function clearTimer(key) {
 export function clearControlsTimers() {
   clearTimer("controlsHideTimer");
   clearTimer("clickToggleTimer");
-  if (singleTouchTapTimer) {
-    clearTimeout(singleTouchTapTimer);
-    singleTouchTapTimer = null;
-  }
-  if (touchRippleTimer) {
-    clearTimeout(touchRippleTimer);
-    touchRippleTimer = null;
-  }
-  cachedSeekRect = null;
-}
-
-function showTouchSeekRipple(label, side) {
-  const { touchSeekRipple } = getDom();
-  if (!touchSeekRipple) return;
-  touchSeekRipple.textContent = label;
-  touchSeekRipple.classList.remove("hidden", "is-left", "is-right");
-  touchSeekRipple.classList.add(side === "left" ? "is-left" : "is-right");
-  if (touchRippleTimer) clearTimeout(touchRippleTimer);
-  touchRippleTimer = setTimeout(() => {
-    touchRippleTimer = null;
-    touchSeekRipple.classList.add("hidden");
-  }, 550);
+  clearTouchTimers();
+  resetSeekRect();
 }
 
 export function pinControlsVisible() {
@@ -326,58 +289,10 @@ export function updatePlayerControlsUI() {
   updateTransportStateUI();
 }
 
-function seekFromRatio(ratio, { commit = true } = {}) {
-  const { video } = getDom();
-  if (!video) return;
-  const dur = getEffectiveDuration(video);
-  if (!Number.isFinite(dur) || dur <= 0) return;
-  const clampedRatio = Math.max(0, Math.min(1, ratio));
-  const targetSec = clampedRatio * dur;
-  if (state.remuxMode) {
-    state.pendingRemuxSeekSec = targetSec;
-    updateTimeAndSeekUI();
-    if (commit) {
-      const target = state.pendingRemuxSeekSec;
-      state.pendingRemuxSeekSec = null;
-      controlHooks.seekToTime(target);
-    }
-    return;
-  }
-  video.currentTime = targetSec;
-  updateTimeAndSeekUI();
-  updateSkipIntroVisibility();
-}
-
-function getSeekRect() {
-  if (!cachedSeekRect || cachedSeekRect.width <= 0) {
-    cachedSeekRect = getDom().seekBar.getBoundingClientRect();
-  }
-  return cachedSeekRect;
-}
-
-function clampHoverLeft(barWidth, ratio) {
-  return Math.round(
-    barWidth <= cachedTipHalfW * 2
-      ? barWidth / 2
-      : Math.max(cachedTipHalfW, Math.min(barWidth - cachedTipHalfW, ratio * barWidth))
-  );
-}
-
-function hideSeekHover() {
-  if (tipVisible) {
-    tipVisible = false;
-    getDom().seekHoverTip?.classList.add("hidden");
-  }
-  hideHoverPreview();
-}
-
 function bindCinemaControls() {
   const {
     video,
     stage,
-    seekBar,
-    seekHoverTip,
-    seekHoverTime,
     ctrlVolumeSlider,
     playerControls,
     upNextCard,
@@ -407,79 +322,6 @@ function bindCinemaControls() {
     const audioIdx = state.audioTracks[0]?.index ?? state.activeAudioIndex ?? 0;
     const ok = await startRemuxStream(ep, pos, audioIdx, { autoPlay: true });
     if (ok) showToast("Reloading episode via ffmpeg remux…");
-  });
-
-  video?.addEventListener("pointerup", (ev) => {
-    if (ev.pointerType !== "touch") return;
-    lastTouchTapHandledAt = Date.now();
-    const rect = stage?.getBoundingClientRect();
-    const relX = rect && rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
-    const zone = relX < 0.35 ? "left" : relX > 0.65 ? "right" : "center";
-
-    if (singleTouchTapTimer && lastTouchTapAt && lastTouchTapHandledAt - lastTouchTapAt < 280 && zone === lastTouchTapZone) {
-      clearTimeout(singleTouchTapTimer);
-      singleTouchTapTimer = null;
-      lastTouchTapAt = 0;
-      if (zone === "left") {
-        seekRelative(-10);
-        showTouchSeekRipple("↺ 10s", "left");
-      } else if (zone === "right") {
-        seekRelative(10);
-        showTouchSeekRipple("10s ↻", "right");
-      } else {
-        togglePlayPause();
-      }
-      return;
-    }
-
-    lastTouchTapAt = lastTouchTapHandledAt;
-    lastTouchTapZone = zone;
-    if (singleTouchTapTimer) clearTimeout(singleTouchTapTimer);
-    singleTouchTapTimer = setTimeout(() => {
-      singleTouchTapTimer = null;
-      if (!stage || !video) return;
-      if (stage.classList.contains("controls-hidden")) {
-        showControlsTemporarily();
-      } else if (!video.paused) {
-        stage.classList.add("controls-hidden");
-        clearTimer("controlsHideTimer");
-      } else {
-        showControlsTemporarily();
-      }
-    }, 260);
-  });
-
-  video?.addEventListener("click", () => {
-    if (Date.now() - lastTouchTapHandledAt < 450) return;
-    if (state.clickToggleTimer) {
-      clearTimer("clickToggleTimer");
-      return;
-    }
-    state.clickToggleTimer = setTimeout(() => {
-      state.clickToggleTimer = null;
-      togglePlayPause();
-    }, 180);
-  });
-
-  video?.addEventListener("dblclick", () => {
-    if (Date.now() - lastTouchTapHandledAt < 450) return;
-    clearTimer("clickToggleTimer");
-    toggleFullscreen();
-  });
-
-  onById("touchPlayBtn", "click", (ev) => {
-    ev.stopPropagation();
-    togglePlayPause();
-  });
-  onById("touchBackBtn", "click", (ev) => {
-    ev.stopPropagation();
-    seekRelative(-10);
-    showTouchSeekRipple("↺ 10s", "left");
-  });
-  onById("touchFwdBtn", "click", (ev) => {
-    ev.stopPropagation();
-    seekRelative(10);
-    showTouchSeekRipple("10s ↻", "right");
   });
 
   stage?.addEventListener("mousemove", () => showControlsTemporarily({ fromMouseMove: true }));
@@ -538,121 +380,13 @@ function bindCinemaControls() {
   });
 
   const onFsChange = () => {
-    cachedSeekRect = null;
+    resetSeekRect();
     updateTransportStateUI();
     showControlsTemporarily();
   };
   document.addEventListener("fullscreenchange", onFsChange);
   document.addEventListener("webkitfullscreenchange", onFsChange);
-  window.addEventListener("resize", () => {
-    cachedSeekRect = null;
-  });
 
-  if (seekHoverTip && typeof ResizeObserver === "function") {
-    new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect?.width ?? 0;
-        if (w <= 0) continue;
-        cachedTipHalfW = Math.max(30, w / 2);
-        if (tipVisible && cachedSeekRect && cachedSeekRect.width > 0) {
-          const leftPx = clampHoverLeft(cachedSeekRect.width, lastHoverRatio);
-          if (leftPx !== lastHoverLeft) {
-            lastHoverLeft = leftPx;
-            seekHoverTip.style.left = `${leftPx}px`;
-          }
-        }
-      }
-    }).observe(seekHoverTip);
-  }
-
-  // Interactive seek bar with cached geometry (0 forced reflows per move)
-  seekBar?.addEventListener("pointerenter", () => {
-    cachedSeekRect = seekBar.getBoundingClientRect();
-  });
-
-  seekBar?.addEventListener("pointerdown", (ev) => {
-    state.isSeeking = true;
-    seekBar.classList.add("dragging");
-    seekBar.setPointerCapture?.(ev.pointerId);
-    const rect = (cachedSeekRect = seekBar.getBoundingClientRect());
-    if (rect.width > 0) {
-      seekFromRatio((ev.clientX - rect.left) / rect.width, { commit: !state.remuxMode });
-    }
-  });
-
-  seekBar?.addEventListener("pointermove", (ev) => {
-    const dur = getEffectiveDuration(video);
-    const rect = getSeekRect();
-    const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
-    if (Number.isFinite(dur) && dur > 0) {
-      lastHoverRatio = ratio;
-      const hoverSec = ratio * dur;
-      const ep = state.currentEpisode;
-      const inHoverIntro =
-        hasValidIntro(ep) && hoverSec >= ep.intro_start_sec && hoverSec <= ep.intro_end_sec;
-      const inHoverOutro = hasValidOutro(ep, dur) && hoverSec >= ep.outro_start_sec;
-      const label = inHoverIntro
-        ? `${formatTime(hoverSec)} · Intro`
-        : inHoverOutro
-        ? `${formatTime(hoverSec)} · Credits`
-        : formatTime(hoverSec);
-      if (seekHoverTime && label !== lastHoverLabel) {
-        lastHoverLabel = label;
-        seekHoverTime.textContent = label;
-      }
-      updateHoverPreview(hoverSec, dur);
-      if (seekHoverTip) {
-        if (!tipVisible) {
-          tipVisible = true;
-          seekHoverTip.classList.remove("hidden");
-        }
-        const leftPx = clampHoverLeft(rect.width, ratio);
-        if (leftPx !== lastHoverLeft) {
-          lastHoverLeft = leftPx;
-          seekHoverTip.style.left = `${leftPx}px`;
-        }
-      }
-    }
-    if (state.isSeeking) {
-      seekFromRatio(ratio, { commit: false });
-    }
-  });
-
-  const finishSeek = (ev, { commit }) => {
-    if (!state.isSeeking) return;
-    state.isSeeking = false;
-    cachedSeekRect = null;
-    seekBar?.classList.remove("dragging");
-    if (seekBar?.hasPointerCapture?.(ev.pointerId)) {
-      seekBar.releasePointerCapture?.(ev.pointerId);
-    }
-    if (commit) {
-      if (state.remuxMode && state.pendingRemuxSeekSec !== null) {
-        const target = state.pendingRemuxSeekSec;
-        state.pendingRemuxSeekSec = null;
-        controlHooks.seekToTime(target);
-      }
-      controlHooks.saveCurrentProgress({ immediate: true });
-      if (ev.pointerType === "touch") hideSeekHover();
-    } else {
-      state.pendingRemuxSeekSec = null;
-      hideSeekHover();
-      updateTimeAndSeekUI();
-    }
-    showControlsTemporarily();
-  };
-
-  seekBar?.addEventListener("pointerup", (ev) => finishSeek(ev, { commit: true }));
-  seekBar?.addEventListener("pointercancel", (ev) => finishSeek(ev, { commit: false }));
-
-  seekBar?.addEventListener("pointerleave", () => {
-    if (!state.isSeeking) {
-      cachedSeekRect = null;
-      hideSeekHover();
-    }
-  });
-
-  // Shortcuts disclosure toggle
   if (toggleShortcutsBtn && shortcutsPanel) {
     toggleShortcutsBtn.addEventListener("click", () => {
       const open = shortcutsPanel.classList.toggle("hidden") === false;
@@ -661,101 +395,28 @@ function bindCinemaControls() {
   }
 }
 
-function bindKeyboardShortcuts() {
-  const { video, stage, skipIntroOverlay, introEditorBar } = getDom();
-
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      if (controlHooks.closeOpenModal()) return;
-      if (introEditorBar && !introEditorBar.classList.contains("hidden")) {
-        introEditorBar.classList.add("hidden");
-        return;
-      }
-    }
-
-    if (state.view !== "watch" || controlHooks.isAnyModalOpen()) return;
-    const tag = (ev.target && ev.target.tagName) || "";
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
-    if (tag === "BUTTON" && ev.code !== "Space") return;
-
-    if (ev.code === "Space") {
-      if (tag === "BUTTON" && stage && !stage.contains(ev.target)) return;
-      ev.preventDefault();
-      togglePlayPause();
-      return;
-    }
-
-    const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-    switch (key) {
-      case "k":
-        ev.preventDefault();
-        togglePlayPause();
-        break;
-      case "ArrowRight":
-        ev.preventDefault();
-        seekRelative(10);
-        break;
-      case "ArrowLeft":
-        ev.preventDefault();
-        seekRelative(-10);
-        break;
-      case "ArrowUp":
-        if (video) {
-          ev.preventDefault();
-          video.muted = false;
-          video.volume = Math.min(1, Math.round((video.volume + 0.1) * 100) / 100);
-          showControlsTemporarily();
-        }
-        break;
-      case "ArrowDown":
-        if (video) {
-          ev.preventDefault();
-          video.volume = Math.max(0, Math.round((video.volume - 0.1) * 100) / 100);
-          showControlsTemporarily();
-        }
-        break;
-      case "s":
-        if (
-          state.activeShow?.media_type !== "movie" &&
-          skipIntroOverlay &&
-          !skipIntroOverlay.classList.contains("hidden")
-        ) {
-          ev.preventDefault();
-          skipIntro();
-        }
-        break;
-      case "c":
-        ev.preventDefault();
-        cycleSubtitles({ fromKeyboard: true });
-        showControlsTemporarily();
-        break;
-      case "m":
-        ev.preventDefault();
-        toggleMute();
-        break;
-      case "n":
-        if (state.activeShow?.media_type !== "movie") {
-          ev.preventDefault();
-          controlHooks.goNextEpisode();
-        }
-        break;
-      case "p":
-        if (state.activeShow?.media_type !== "movie") {
-          ev.preventDefault();
-          controlHooks.goPrevEpisode();
-        }
-        break;
-      case "f":
-        ev.preventDefault();
-        toggleFullscreen();
-        break;
-    }
-  });
-}
-
 export function initPlayerControls(hooks = {}) {
   controlHooks = { ...controlHooks, ...hooks };
   getDom();
   bindCinemaControls();
-  bindKeyboardShortcuts();
+  initPlayerSeek({
+    getVideo: () => getDom().video,
+    seekToTime: (...args) => controlHooks.seekToTime(...args),
+    saveCurrentProgress: (...args) => controlHooks.saveCurrentProgress(...args),
+    updateTimeAndSeekUI,
+    showControlsTemporarily,
+  });
+  initPlayerShortcuts({
+    getDom,
+    togglePlayPause,
+    toggleMute,
+    toggleFullscreen,
+    seekRelative,
+    showControlsTemporarily,
+    clearTimer,
+    goNextEpisode: () => controlHooks.goNextEpisode(),
+    goPrevEpisode: () => controlHooks.goPrevEpisode(),
+    isAnyModalOpen: () => controlHooks.isAnyModalOpen(),
+    closeOpenModal: () => controlHooks.closeOpenModal(),
+  });
 }

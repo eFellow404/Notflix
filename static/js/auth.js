@@ -2,9 +2,6 @@ import {
   api,
   byId,
   clearInputs,
-  el,
-  encodePath,
-  formatBytes,
   runBusyWithError,
   setError,
   setTogglePair,
@@ -20,8 +17,23 @@ import {
   refreshOfflineCache,
   saveOfflineProfile,
 } from "./offline.js";
+import {
+  checkSecureContext,
+  createNewUserCryptoMaterial,
+  derivePasswordKeys,
+  isVaultUnlocked,
+  lockVault,
+  unlockVault,
+} from "./crypto.js";
+import { clearVaultState } from "./vault-api.js";
+import { initAdminPanel, loadAdminData, resetAdminUiState } from "./auth-admin.js";
+import {
+  initAccountModal,
+  parseKdfParams,
+  renderProfileSummary,
+  validateNewPassword,
+} from "./auth-account.js";
 
-const BYTES_PER_GB = 1024 * 1024 * 1024;
 const AUTH_SECRET_INPUTS = [
   "setupPasswordInput",
   "setupConfirmInput",
@@ -31,11 +43,6 @@ const AUTH_SECRET_INPUTS = [
   "registerConfirmInput",
   "registerPasscodeInput",
 ];
-const CHANGE_PASSWORD_INPUTS = [
-  "curPasswordInput",
-  "newPasswordInput",
-  "confirmNewPasswordInput",
-];
 
 let authCallbacks = {
   onAuthenticated: async () => {},
@@ -44,53 +51,54 @@ let authCallbacks = {
 
 let accountModalHandle = null;
 let authActiveTab = "login";
-let accountActiveTab = "profile";
-let adminUsersCache = [];
-let adminSettingsCache = null;
-let editingUserId = null;
-let confirmDeleteUserId = null;
 let handlingUnauthorized = false;
 
 export function isAdmin() {
   return Boolean(state.authEnabled && state.currentUser?.role === "admin");
 }
 
-function bytesToGbInput(bytes) {
-  const n = Number(bytes);
-  if (!Number.isFinite(n) || n <= 0) return "0";
-  const gb = n / BYTES_PER_GB;
-  return Number.isInteger(gb) ? String(gb) : gb.toFixed(1);
-}
-
-function gbInputToBytes(raw) {
-  const n = Number(String(raw ?? "").trim());
-  return Number.isFinite(n) && n > 0 ? Math.round(n * BYTES_PER_GB) : 0;
-}
-
-function validateNewPassword(pw, confirm, label = "Password") {
-  if (pw.length < 6) return `${label} must be at least 6 characters.`;
-  if (pw !== confirm) return `${label}s do not match.`;
-  return null;
+function setE2eeAuthButtonsDisabled(disabled) {
+  for (const id of [
+    "setupSubmitBtn",
+    "loginSubmitBtn",
+    "registerSubmitBtn",
+    "vaultUnlockSubmitBtn",
+  ]) {
+    const btn = byId(id);
+    if (btn) btn.disabled = Boolean(disabled);
+  }
 }
 
 export async function checkAuthStatus() {
   try {
     const res = await api("/api/auth/status", { skipAuthRedirect: true });
     state.authEnabled = Boolean(res.auth_enabled);
+    state.e2eeEnabled = Boolean(res.e2ee_enabled);
     state.needsSetup = Boolean(res.needs_setup);
     state.signupEnabled = Boolean(res.signup_enabled);
     state.currentUser = res.user || null;
+    state.cryptoBundle = res.crypto_bundle || null;
+    state.vaultUnlocked = state.e2eeEnabled ? isVaultUnlocked() : false;
     saveOfflineProfile(state.authEnabled, state.currentUser);
     return res;
   } catch (err) {
     // 404 or missing endpoint means standard local notflix without auth
     if (err.status === 404) {
       state.authEnabled = false;
+      state.e2eeEnabled = false;
+      state.vaultUnlocked = false;
+      state.cryptoBundle = null;
       state.needsSetup = false;
       state.signupEnabled = false;
       state.currentUser = null;
       saveOfflineProfile(false, null);
-      return { auth_enabled: false, needs_setup: false, signup_enabled: false, user: null };
+      return {
+        auth_enabled: false,
+        e2ee_enabled: false,
+        needs_setup: false,
+        signup_enabled: false,
+        user: null,
+      };
     }
     throw err;
   }
@@ -98,8 +106,25 @@ export async function checkAuthStatus() {
 
 export function applyServerModeUI() {
   const accountBtn = byId("accountBtn");
+  const e2eeOn = Boolean(state.authEnabled && state.e2eeEnabled);
+  const insecureE2ee = e2eeOn && !checkSecureContext();
+
+  byId("authE2eeBadge")?.classList.toggle("hidden", !e2eeOn);
+  byId("httpsRequiredBanner")?.classList.toggle("hidden", !insecureE2ee);
+  byId("setupZeroRecoveryBox")?.classList.toggle("hidden", !e2eeOn);
+  byId("registerZeroRecoveryBox")?.classList.toggle("hidden", !e2eeOn);
+  byId("lockVaultBtn")?.classList.toggle("hidden", !e2eeOn);
+  byId("adminAddUserForm")?.classList.toggle("hidden", e2eeOn);
+
+  const setupAck = byId("setupZeroRecoveryAck");
+  if (setupAck) setupAck.required = e2eeOn;
+  const regAck = byId("registerZeroRecoveryAck");
+  if (regAck) regAck.required = e2eeOn;
+  setE2eeAuthButtonsDisabled(insecureE2ee);
+
   if (!state.authEnabled) {
     accountBtn?.classList.add("hidden");
+    byId("syncKeysBanner")?.classList.add("hidden");
     return;
   }
 
@@ -108,7 +133,8 @@ export function applyServerModeUI() {
 
   if (state.currentUser && accountBtn) {
     const { username } = state.currentUser;
-    accountBtn.textContent = isAdmin() ? `★ ${username}` : `● ${username}`;
+    const prefix = isAdmin() ? "★" : e2eeOn ? "🔒" : "●";
+    accountBtn.textContent = `${prefix} ${username}`;
     accountBtn.title = isAdmin()
       ? `${username} (Admin) — Account & Server Settings`
       : `${username} — Account Settings`;
@@ -121,8 +147,9 @@ export function applyServerModeUI() {
     openAddModalLabel: "Add Media",
     emptyAddBtn: "+ Add Your First Media",
     emptyLibraryTitle: "No media added yet",
-    emptyLibraryDesc:
-      "Upload a movie or TV show folder to start streaming. Notflix automatically organizes seasons, detects intros, and remembers where you left off.",
+    emptyLibraryDesc: e2eeOn
+      ? "Upload a movie or TV show folder. Everything—videos, subtitles, artwork, and titles—is encrypted in your browser with post-quantum cryptography before reaching the server."
+      : "Upload a movie or TV show folder to start streaming. Notflix automatically organizes seasons, detects intros, and remembers where you left off.",
   };
   for (const [id, text] of Object.entries(textMap)) {
     const node = byId(id);
@@ -164,9 +191,11 @@ function syncAuthGateForms() {
 
 export function showAuthGate(errorMessage = "") {
   if (!state.authEnabled) return;
+  hideVaultUnlockGate();
   authActiveTab = "login";
   setError("authError", errorMessage);
   byId("authGate")?.classList.remove("hidden");
+  applyServerModeUI();
   syncAuthGateForms();
 }
 
@@ -174,6 +203,54 @@ function hideAuthGate() {
   setError("authError", "");
   byId("authGate")?.classList.add("hidden");
   clearInputs(AUTH_SECRET_INPUTS);
+  const setupAck = byId("setupZeroRecoveryAck");
+  if (setupAck) setupAck.checked = false;
+  const regAck = byId("registerZeroRecoveryAck");
+  if (regAck) regAck.checked = false;
+}
+
+export function showVaultUnlockGate(errorMessage = "") {
+  if (!state.authEnabled || !state.e2eeEnabled) return;
+  hideAuthGate();
+  const subtitle = byId("vaultUnlockSubtitle");
+  if (subtitle) {
+    subtitle.textContent = state.currentUser?.username
+      ? `Welcome back, ${state.currentUser.username}. Enter your password to unlock your encrypted vault.`
+      : "Enter your password to unlock your encrypted vault.";
+  }
+  const insecure = !checkSecureContext();
+  setError(
+    "vaultUnlockError",
+    insecure
+      ? "HTTPS or localhost is required for WebCrypto end-to-end encryption."
+      : errorMessage,
+  );
+  const submitBtn = byId("vaultUnlockSubmitBtn");
+  if (submitBtn) submitBtn.disabled = insecure;
+  byId("vaultUnlockGate")?.classList.remove("hidden");
+  if (!insecure) byId("vaultUnlockPassword")?.focus();
+}
+
+export function hideVaultUnlockGate() {
+  setError("vaultUnlockError", "");
+  clearInputs(["vaultUnlockPassword"]);
+  byId("vaultUnlockGate")?.classList.add("hidden");
+}
+
+async function finishAuthenticatedSession(res, onSuccess) {
+  state.currentUser = res.user;
+  if (res.crypto_bundle) {
+    state.cryptoBundle = res.crypto_bundle;
+  }
+  state.vaultUnlocked = state.e2eeEnabled ? isVaultUnlocked() : false;
+  handlingUnauthorized = false;
+  saveOfflineProfile(state.authEnabled, state.currentUser);
+  await refreshOfflineCache();
+  onSuccess?.(res);
+  hideAuthGate();
+  hideVaultUnlockGate();
+  applyServerModeUI();
+  await authCallbacks.onAuthenticated();
 }
 
 async function submitAuthAction({ btnId, busyLabel, endpoint, payload, onSuccess }) {
@@ -183,14 +260,7 @@ async function submitAuthAction({ btnId, busyLabel, endpoint, payload, onSuccess
       skipAuthRedirect: true,
       body: JSON.stringify(payload),
     });
-    state.currentUser = res.user;
-    handlingUnauthorized = false;
-    saveOfflineProfile(state.authEnabled, state.currentUser);
-    await refreshOfflineCache();
-    onSuccess?.(res);
-    hideAuthGate();
-    applyServerModeUI();
-    await authCallbacks.onAuthenticated();
+    await finishAuthenticatedSession(res, onSuccess);
   });
 }
 
@@ -206,6 +276,37 @@ async function handleSetupSubmit(ev) {
     : validateNewPassword(password, confirm);
   if (errMsg) {
     setError("authError", errMsg);
+    return;
+  }
+
+  if (state.e2eeEnabled) {
+    if (!checkSecureContext()) {
+      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
+      return;
+    }
+    if (!byId("setupZeroRecoveryAck")?.checked) {
+      setError("authError", "Please acknowledge that there is no password recovery.");
+      return;
+    }
+    await runBusyWithError(byId("setupSubmitBtn"), "Generating PQ Keys…", "authError", async () => {
+      const material = await createNewUserCryptoMaterial(password);
+      const res = await api("/api/auth/setup", {
+        method: "POST",
+        skipAuthRedirect: true,
+        body: JSON.stringify({
+          username,
+          ...material,
+          signup_passcode: signupPasscode,
+        }),
+      });
+      state.cryptoBundle = res.crypto_bundle || null;
+      state.vaultUnlocked = isVaultUnlocked();
+      await finishAuthenticatedSession(res, (data) => {
+        state.needsSetup = false;
+        state.signupEnabled = Boolean(data.signup_enabled);
+        showToast(`Welcome, ${data.user.username}! E2EE admin vault is ready.`, "success");
+      });
+    });
     return;
   }
 
@@ -229,6 +330,34 @@ async function handleLoginSubmit(ev) {
 
   if (!username || !password) {
     setError("authError", "Please enter your username and password.");
+    return;
+  }
+
+  if (state.e2eeEnabled) {
+    if (!checkSecureContext()) {
+      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
+      return;
+    }
+    await runBusyWithError(byId("loginSubmitBtn"), "Unlocking…", "authError", async () => {
+      const kdfRes = await api(
+        `/api/auth/kdf-params?username=${encodeURIComponent(username)}`,
+        { skipAuthRedirect: true },
+      );
+      const { authSecret } = await derivePasswordKeys(
+        password,
+        kdfRes.kdf_salt,
+        parseKdfParams(kdfRes.kdf_params),
+      );
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        skipAuthRedirect: true,
+        body: JSON.stringify({ username, auth_secret: authSecret }),
+      });
+      await unlockVault({ password, cryptoBundle: res.crypto_bundle });
+      state.cryptoBundle = res.crypto_bundle || null;
+      state.vaultUnlocked = true;
+      await finishAuthenticatedSession(res);
+    });
     return;
   }
 
@@ -256,6 +385,40 @@ async function handleRegisterSubmit(ev) {
     return;
   }
 
+  if (state.e2eeEnabled) {
+    if (!checkSecureContext()) {
+      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
+      return;
+    }
+    if (!byId("registerZeroRecoveryAck")?.checked) {
+      setError("authError", "Please acknowledge that there is no password recovery.");
+      return;
+    }
+    await runBusyWithError(
+      byId("registerSubmitBtn"),
+      "Generating PQ Keys…",
+      "authError",
+      async () => {
+        const material = await createNewUserCryptoMaterial(password);
+        const res = await api("/api/auth/register", {
+          method: "POST",
+          skipAuthRedirect: true,
+          body: JSON.stringify({
+            username,
+            passcode,
+            ...material,
+          }),
+        });
+        state.cryptoBundle = res.crypto_bundle || null;
+        state.vaultUnlocked = isVaultUnlocked();
+        await finishAuthenticatedSession(res, (data) => {
+          showToast(`Account created — welcome, ${data.user.username}!`, "success");
+        });
+      },
+    );
+    return;
+  }
+
   await submitAuthAction({
     btnId: "registerSubmitBtn",
     busyLabel: "Creating Account…",
@@ -265,105 +428,69 @@ async function handleRegisterSubmit(ev) {
   });
 }
 
-/* ==================== ACCOUNT & ADMIN MODAL ==================== */
+async function handleVaultUnlockSubmit(ev) {
+  ev.preventDefault();
+  const password = byId("vaultUnlockPassword").value;
+  if (!password) {
+    setError("vaultUnlockError", "Please enter your vault password.");
+    return;
+  }
+  if (!checkSecureContext()) {
+    setError("vaultUnlockError", "HTTPS or localhost is required for WebCrypto E2EE.");
+    return;
+  }
+
+  await runBusyWithError(
+    byId("vaultUnlockSubmitBtn"),
+    "Unlocking…",
+    "vaultUnlockError",
+    async () => {
+      if (!state.cryptoBundle) {
+        await checkAuthStatus();
+      }
+      if (!state.cryptoBundle) {
+        clearSessionUI("Session expired. Please sign in again.");
+        return;
+      }
+      await unlockVault({ password, cryptoBundle: state.cryptoBundle });
+      state.vaultUnlocked = true;
+      hideVaultUnlockGate();
+      applyServerModeUI();
+      await authCallbacks.onAuthenticated();
+    },
+  );
+}
 
 function clearSessionUI(errorMessage = "") {
   closeAllModals({ force: true });
+  lockVault();
+  clearVaultState();
+  state.vaultUnlocked = false;
+  state.cryptoBundle = null;
   state.currentUser = null;
   state.shows = [];
+  hideVaultUnlockGate();
   applyServerModeUI();
   authCallbacks.onLoggedOut();
   showAuthGate(errorMessage);
 }
 
-function renderProfileSummary() {
-  const user = state.currentUser;
-  if (!user) return;
-  byId("accountUsername").textContent = user.username;
-  const roleBadge = byId("accountRoleBadge");
-  roleBadge.textContent = user.role === "admin" ? "Admin" : "Member";
-  roleBadge.classList.toggle("pill-accent", user.role === "admin");
-
-  const used = Number(user.storage_used_bytes || 0);
-  const quota = Number(user.quota_bytes || 0);
-  const storageText = byId("accountStorageText");
-  const barWrap = byId("accountStorageBarWrap");
-  const fill = byId("accountStorageFill");
-
-  if (quota > 0) {
-    const pct = Math.max(0, Math.min(100, Math.round((used / quota) * 100)));
-    storageText.textContent = `${formatBytes(used)} of ${formatBytes(quota)} used (${pct}%)`;
-    barWrap.classList.remove("hidden");
-    fill.style.width = `${pct}%`;
-    fill.classList.toggle("complete", pct < 85);
-  } else {
-    storageText.textContent = `${formatBytes(used)} used · Unlimited quota`;
-    barWrap.classList.add("hidden");
-  }
+function handleLockVault() {
+  if (!state.e2eeEnabled) return;
+  closeAllModals({ force: true });
+  lockVault();
+  clearVaultState();
+  state.vaultUnlocked = false;
+  state.shows = [];
+  authCallbacks.onLoggedOut();
+  showVaultUnlockGate();
 }
 
-function switchAccountTab(tab) {
-  accountActiveTab = tab === "admin" && isAdmin() ? "admin" : "profile";
-  const isProfile = accountActiveTab === "profile";
-
-  setTogglePair("accountTabProfile", "accountTabAdmin", isProfile, "aria-selected");
-  byId("accountProfilePane")?.classList.toggle("hidden", !isProfile);
-  byId("accountAdminPane")?.classList.toggle("hidden", isProfile);
-  if (!isProfile) loadAdminData();
-}
-
-async function openAccountModal(initialTab = "profile") {
-  if (!state.authEnabled || !state.currentUser) return;
-  editingUserId = null;
-  confirmDeleteUserId = null;
-
-  // Refresh latest user usage silently
-  try {
-    await checkAuthStatus();
-    applyServerModeUI();
-  } catch {
-    // Use cached user info
-  }
-  if (!state.currentUser) {
-    showAuthGate("Session expired. Please sign in again.");
-    return;
-  }
-
-  renderProfileSummary();
-  setError("changePasswordError", "");
-  clearInputs(CHANGE_PASSWORD_INPUTS);
-  byId("accountTabs")?.classList.toggle("hidden", !isAdmin());
-  switchAccountTab(initialTab);
-  accountModalHandle?.open();
-}
-
-async function handleChangePassword(ev) {
-  ev.preventDefault();
-  const currentPassword = byId("curPasswordInput").value;
-  const newPassword = byId("newPasswordInput").value;
-  const confirmPassword = byId("confirmNewPasswordInput").value;
-
-  const errMsg =
-    !currentPassword || !newPassword
-      ? "Please fill out your current and new password."
-      : validateNewPassword(newPassword, confirmPassword, "New password");
-  if (errMsg) {
-    setError("changePasswordError", errMsg);
-    return;
-  }
-
-  await runBusyWithError(byId("changePasswordBtn"), "Updating…", "changePasswordError", async () => {
-    await api("/api/auth/password", {
-      method: "POST",
-      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
-    });
-    clearInputs(CHANGE_PASSWORD_INPUTS);
-    showToast("Password updated", "success");
-  });
-}
-
-async function handleSignOut() {
-  await withButtonBusy(byId("signOutBtn"), "Signing Out…", async () => {
+async function handleSignOut(btnId = "signOutBtn") {
+  await withButtonBusy(byId(btnId), "Signing Out…", async () => {
+    lockVault();
+    clearVaultState();
+    state.vaultUnlocked = false;
     await clearOfflineForCurrentScope().catch(() => {});
     clearOfflineProfile();
     try {
@@ -375,284 +502,6 @@ async function handleSignOut() {
   });
 }
 
-/* ==================== ADMIN PANEL ==================== */
-
-function renderAdminSettings(settings) {
-  adminSettingsCache = settings;
-  const diskInfo = byId("adminDiskInfo");
-  if (diskInfo) {
-    const avail = formatBytes(settings.available_disk_bytes || 0);
-    const minFree = formatBytes(settings.min_free_bytes || 0);
-    diskInfo.textContent = `Available disk: ${avail} (min free reserve: ${minFree})`;
-  }
-  const toggle = byId("adminSignupEnabledToggle");
-  if (toggle) toggle.checked = Boolean(settings.signup_enabled);
-
-  const statusPill = byId("adminPasscodeStatus");
-  if (statusPill) {
-    statusPill.textContent = settings.has_signup_passcode ? "Passcode configured" : "No passcode set";
-    statusPill.classList.toggle("pill-accent", !settings.has_signup_passcode);
-  }
-
-  const defaultQuotaGb = bytesToGbInput(settings.default_quota_bytes);
-  const defaultQuotaInput = byId("adminDefaultQuotaInput");
-  if (defaultQuotaInput) defaultQuotaInput.value = defaultQuotaGb;
-
-  const newQuotaInput = byId("adminNewQuota");
-  if (newQuotaInput && !newQuotaInput.value) newQuotaInput.value = defaultQuotaGb;
-}
-
-function renderAdminUserEditRow(user, isSelf) {
-  const field = (label, control) =>
-    el("label", { className: "field admin-inline-field" }, el("span", null, label), control);
-
-  const roleSelect = el(
-    "select",
-    {
-      className: "select-control",
-      disabled: isSelf,
-      dataset: { editField: "role" },
-      "aria-label": "Role",
-    },
-    el("option", { value: "user", selected: user.role !== "admin" }, "Member"),
-    el("option", { value: "admin", selected: user.role === "admin" }, "Admin")
-  );
-  const quotaInput = el("input", {
-    type: "number",
-    min: "0",
-    step: "0.5",
-    value: bytesToGbInput(user.quota_bytes),
-    placeholder: "0 = Unlimited",
-    dataset: { editField: "quota" },
-  });
-  const passInput = el("input", {
-    type: "password",
-    placeholder: "New password (optional)",
-    autocomplete: "new-password",
-    dataset: { editField: "pass" },
-  });
-
-  return el(
-    "div",
-    { className: "admin-user-edit-row" },
-    field("Role", roleSelect),
-    field("Quota (GB, 0 = ∞)", quotaInput),
-    field("Reset Password", passInput),
-    el(
-      "button",
-      { className: "btn btn-primary btn-xs", type: "button", dataset: { saveUser: user.id } },
-      "Save"
-    )
-  );
-}
-
-function renderAdminUsers() {
-  const listEl = byId("adminUsersList");
-  if (!listEl) return;
-
-  if (!adminUsersCache.length) {
-    listEl.replaceChildren(el("div", { className: "muted small" }, "No users found."));
-    return;
-  }
-
-  const frag = document.createDocumentFragment();
-  for (const user of adminUsersCache) {
-    const isSelf = state.currentUser && user.id === state.currentUser.id;
-    const isEditing = editingUserId === user.id;
-    const isConfirming = confirmDeleteUserId === user.id;
-    const quotaText = user.quota_bytes > 0 ? formatBytes(user.quota_bytes) : "Unlimited";
-    const usageLabel = `${formatBytes(user.storage_used_bytes || 0)} / ${quotaText}`;
-
-    frag.appendChild(
-      el(
-        "div",
-        { className: "admin-user-row" },
-        el(
-          "div",
-          { className: "admin-user-main" },
-          el(
-            "div",
-            { className: "admin-user-info" },
-            el(
-              "div",
-              { className: "admin-user-name-row" },
-              el("strong", null, user.username),
-              isSelf ? el("span", { className: "muted small" }, "(you)") : null,
-              el(
-                "span",
-                { className: user.role === "admin" ? "pill pill-accent" : "pill" },
-                user.role === "admin" ? "Admin" : "Member"
-              )
-            ),
-            el("div", { className: "muted small" }, `Storage: ${usageLabel}`)
-          ),
-          el(
-            "div",
-            { className: "admin-user-actions" },
-            el(
-              "button",
-              { className: "btn btn-secondary btn-xs", type: "button", dataset: { editUser: user.id } },
-              isEditing ? "Cancel" : "Edit"
-            ),
-            !isSelf
-              ? el(
-                  "button",
-                  {
-                    className: isConfirming ? "btn btn-primary btn-xs" : "btn btn-danger btn-xs",
-                    type: "button",
-                    dataset: { deleteUser: user.id },
-                  },
-                  isConfirming ? "Confirm Delete" : "Delete"
-                )
-              : null
-          )
-        ),
-        isEditing ? renderAdminUserEditRow(user, isSelf) : null
-      )
-    );
-  }
-
-  listEl.replaceChildren(frag);
-}
-
-async function loadAdminData() {
-  setError("adminSettingsError", "");
-  setError("adminUsersError", "");
-
-  try {
-    const [settingsRes, usersRes] = await Promise.all([
-      api("/api/admin/settings"),
-      api("/api/admin/users"),
-    ]);
-    renderAdminSettings(settingsRes);
-    adminUsersCache = usersRes.users || [];
-    renderAdminUsers();
-  } catch (err) {
-    if (err.status === 401) return;
-    setError("adminUsersError", `Failed to load admin data: ${err.message}`);
-  }
-}
-
-async function handleSaveAdminSettings() {
-  const payload = {
-    signup_enabled: Boolean(byId("adminSignupEnabledToggle").checked),
-    default_quota_bytes: gbInputToBytes(byId("adminDefaultQuotaInput").value),
-  };
-  const passcode = byId("adminPasscodeInput").value.trim();
-  if (passcode) payload.signup_passcode = passcode;
-
-  await runBusyWithError(byId("adminSaveSettingsBtn"), "Saving…", "adminSettingsError", async () => {
-    const res = await api("/api/admin/settings", { method: "PUT", body: JSON.stringify(payload) });
-    state.signupEnabled = Boolean(res.signup_enabled);
-    clearInputs(["adminPasscodeInput"]);
-    renderAdminSettings(res);
-    showToast("Server settings updated", "success");
-  });
-}
-
-async function handleAdminAddUser(ev) {
-  ev.preventDefault();
-  const username = byId("adminNewUsername").value.trim();
-  const password = byId("adminNewPassword").value;
-  const role = byId("adminNewRole").value === "admin" ? "admin" : "user";
-  const quotaBytes = gbInputToBytes(byId("adminNewQuota").value);
-
-  if (!username || password.length < 6) {
-    setError("adminUsersError", "Enter a username and a password (at least 6 characters).");
-    return;
-  }
-
-  await runBusyWithError(byId("adminAddUserBtn"), "Creating…", "adminUsersError", async () => {
-    await api("/api/admin/users", {
-      method: "POST",
-      body: JSON.stringify({ username, password, role, quota_bytes: quotaBytes }),
-    });
-    clearInputs(["adminNewUsername", "adminNewPassword"]);
-    byId("adminNewRole").value = "user";
-    if (adminSettingsCache) {
-      byId("adminNewQuota").value = bytesToGbInput(adminSettingsCache.default_quota_bytes);
-    }
-    showToast(`Created user "${username}"`, "success");
-    await loadAdminData();
-  });
-}
-
-async function saveEditedUser(saveBtn) {
-  const uid = saveBtn.dataset.saveUser;
-  const row = saveBtn.closest(".admin-user-row");
-  const roleEl = row?.querySelector('[data-edit-field="role"]');
-  const quotaEl = row?.querySelector('[data-edit-field="quota"]');
-  const passEl = row?.querySelector('[data-edit-field="pass"]');
-
-  const payload = {
-    role: roleEl?.value === "admin" ? "admin" : "user",
-    quota_bytes: gbInputToBytes(quotaEl?.value),
-  };
-  const newPass = passEl?.value || "";
-  if (newPass) {
-    if (newPass.length < 6) {
-      setError("adminUsersError", "Reset password must be at least 6 characters.");
-      return;
-    }
-    payload.password = newPass;
-  }
-
-  await runBusyWithError(saveBtn, "Saving…", "adminUsersError", async () => {
-    await api(`/api/admin/users/${encodePath(uid)}`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    });
-    editingUserId = null;
-    showToast("User updated", "success");
-    await loadAdminData();
-    if (state.currentUser?.id === uid) {
-      await checkAuthStatus();
-      renderProfileSummary();
-    }
-  });
-}
-
-async function deleteUser(delBtn) {
-  const uid = delBtn.dataset.deleteUser;
-  if (confirmDeleteUserId !== uid) {
-    confirmDeleteUserId = uid;
-    editingUserId = null;
-    renderAdminUsers();
-    return;
-  }
-
-  await runBusyWithError(delBtn, "Deleting…", "adminUsersError", async () => {
-    await api(`/api/admin/users/${encodePath(uid)}`, { method: "DELETE" });
-    confirmDeleteUserId = null;
-    showToast("User deleted");
-    await loadAdminData();
-  });
-}
-
-async function handleAdminUsersListClick(ev) {
-  setError("adminUsersError", "");
-
-  const editBtn = ev.target.closest("[data-edit-user]");
-  if (editBtn) {
-    const uid = editBtn.dataset.editUser;
-    confirmDeleteUserId = null;
-    editingUserId = editingUserId === uid ? null : uid;
-    renderAdminUsers();
-    return;
-  }
-
-  const saveBtn = ev.target.closest("[data-save-user]");
-  if (saveBtn) {
-    await saveEditedUser(saveBtn);
-    return;
-  }
-
-  const delBtn = ev.target.closest("[data-delete-user]");
-  if (delBtn) {
-    await deleteUser(delBtn);
-  }
-}
-
 export function initAuth(hooks = {}) {
   authCallbacks = { ...authCallbacks, ...hooks };
 
@@ -660,8 +509,7 @@ export function initAuth(hooks = {}) {
     backdropId: "accountModalBackdrop",
     closeIds: ["closeAccountModalBtn"],
     onClose: () => {
-      editingUserId = null;
-      confirmDeleteUserId = null;
+      resetAdminUiState();
     },
   });
 
@@ -670,8 +518,6 @@ export function initAuth(hooks = {}) {
     handlingUnauthorized = true;
     clearSessionUI("Session expired. Please sign in again.");
   });
-
-  byId("accountBtn")?.addEventListener("click", () => openAccountModal("profile"));
 
   byId("authTabLogin")?.addEventListener("click", () => {
     authActiveTab = "login";
@@ -688,13 +534,25 @@ export function initAuth(hooks = {}) {
   byId("authSetupForm")?.addEventListener("submit", handleSetupSubmit);
   byId("authLoginForm")?.addEventListener("submit", handleLoginSubmit);
   byId("authRegisterForm")?.addEventListener("submit", handleRegisterSubmit);
+  byId("vaultUnlockForm")?.addEventListener("submit", handleVaultUnlockSubmit);
+  byId("vaultUnlockSignOutBtn")?.addEventListener("click", () =>
+    handleSignOut("vaultUnlockSignOutBtn"),
+  );
 
-  byId("accountTabProfile")?.addEventListener("click", () => switchAccountTab("profile"));
-  byId("accountTabAdmin")?.addEventListener("click", () => switchAccountTab("admin"));
-  byId("changePasswordForm")?.addEventListener("submit", handleChangePassword);
-  byId("signOutBtn")?.addEventListener("click", handleSignOut);
+  initAdminPanel({
+    checkAuthStatus,
+    onProfileUpdated: renderProfileSummary,
+  });
 
-  byId("adminSaveSettingsBtn")?.addEventListener("click", handleSaveAdminSettings);
-  byId("adminAddUserForm")?.addEventListener("submit", handleAdminAddUser);
-  byId("adminUsersList")?.addEventListener("click", handleAdminUsersListClick);
+  initAccountModal({
+    isAdmin,
+    checkAuthStatus,
+    applyServerModeUI,
+    showAuthGate,
+    loadAdminData,
+    resetAdminUiState,
+    onLockVault: handleLockVault,
+    onSignOut: handleSignOut,
+    openModal: () => accountModalHandle?.open(),
+  });
 }

@@ -31,7 +31,91 @@ import {
   savedRecords,
 } from "./offline-store.js";
 
-async function decodeOfflineE2eeRecord(rec) {
+export function mergeVaultUserStates(baseState, incomingState) {
+  const norm = (raw) => {
+    if (!raw || typeof raw !== "object") {
+      return { version: 1, current_episode_id: null, last_watched_at: null, episodes: {} };
+    }
+    return {
+      version: 1,
+      current_episode_id: raw.current_episode_id || null,
+      last_watched_at: raw.last_watched_at || null,
+      episodes: raw.episodes && typeof raw.episodes === "object" ? raw.episodes : {},
+    };
+  };
+
+  const compareIso = (a, b) => {
+    const sa = a ? String(a) : "";
+    const sb = b ? String(b) : "";
+    if (!sa && !sb) return 0;
+    if (sa && !sb) return 1;
+    if (!sa && sb) return -1;
+    const ta = Date.parse(sa);
+    const tb = Date.parse(sb);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return ta - tb;
+    }
+    return sa === sb ? 0 : sa > sb ? 1 : -1;
+  };
+
+  const base = norm(baseState);
+  const inc = norm(incomingState);
+
+  const episodes = {};
+  const epIds = new Set([...Object.keys(base.episodes), ...Object.keys(inc.episodes)]);
+  for (const epId of epIds) {
+    const a = base.episodes[epId];
+    const b = inc.episodes[epId];
+    const hasA = Boolean(a && typeof a === "object");
+    const hasB = Boolean(b && typeof b === "object");
+    if (hasA && !hasB) {
+      episodes[epId] = { ...a };
+    } else if (!hasA && hasB) {
+      episodes[epId] = { ...b };
+    } else if (hasA && hasB) {
+      const cmp = compareIso(b.updated_at, a.updated_at);
+      const older = cmp >= 0 ? a : b;
+      const newer = cmp >= 0 ? b : a;
+      const mergedEp = { ...older, ...newer };
+      if (newer.intro_cleared === true) {
+        delete mergedEp.intro_start_sec;
+        delete mergedEp.intro_end_sec;
+        delete mergedEp.intro_source;
+      } else if (
+        newer.intro_start_sec !== undefined &&
+        newer.intro_start_sec !== null &&
+        newer.intro_end_sec !== undefined &&
+        newer.intro_end_sec !== null
+      ) {
+        delete mergedEp.intro_cleared;
+      }
+      episodes[epId] = mergedEp;
+    }
+  }
+
+  const lastCmp = compareIso(inc.last_watched_at, base.last_watched_at);
+  let lastWatchedAt;
+  let currentEpisodeId;
+  if (lastCmp > 0) {
+    lastWatchedAt = inc.last_watched_at;
+    currentEpisodeId = inc.current_episode_id || base.current_episode_id || null;
+  } else if (lastCmp < 0) {
+    lastWatchedAt = base.last_watched_at;
+    currentEpisodeId = base.current_episode_id || inc.current_episode_id || null;
+  } else {
+    lastWatchedAt = inc.last_watched_at || base.last_watched_at || null;
+    currentEpisodeId = inc.current_episode_id || base.current_episode_id || null;
+  }
+
+  return {
+    version: 1,
+    current_episode_id: currentEpisodeId,
+    last_watched_at: lastWatchedAt,
+    episodes,
+  };
+}
+
+export async function decodeOfflineE2eeRecord(rec) {
   if (!rec?.isE2ee) return rec;
   if (!isVaultUnlocked()) {
     return {
@@ -134,9 +218,45 @@ async function ensureOfflineE2eePosterUrl(rec) {
 }
 
 async function decodeShowOfflineRecords(rawRecs) {
+  if (rawRecs.length > 0 && rawRecs[0]?.isE2ee && isVaultUnlocked()) {
+    await getOrUnwrapKeyForOfflineRecord(rawRecs[0]).catch(() => null);
+  }
   const recs = await Promise.all(rawRecs.map((r) => (r.isE2ee ? decodeOfflineE2eeRecord(r) : r)));
   recs.sort(compareOfflineRecords);
   const first = recs[0];
+
+  if (first?.isE2ee && isVaultUnlocked()) {
+    const showId = String(first.vaultItemId || first.showId);
+    let merged = state.vaultStateByItem.get(showId) || null;
+    for (const r of recs) {
+      if (r._userState) {
+        merged = mergeVaultUserStates(merged, r._userState);
+      }
+    }
+    if (merged) {
+      state.vaultStateByItem.set(showId, merged);
+      for (const r of recs) {
+        const epState = merged.episodes?.[r.id];
+        if (!epState) continue;
+        const epMeta = Array.isArray(r._meta?.episodes)
+          ? r._meta.episodes.find((e) => e.id === r.id)
+          : null;
+        r.positionSec = Number.isFinite(epState.position_sec) ? Math.max(0, epState.position_sec) : 0;
+        if (Number.isFinite(epState.duration_sec) && epState.duration_sec > 0) {
+          r.durationSec = epState.duration_sec;
+        }
+        r.watched = Boolean(epState.watched);
+        r.updatedAt = epState.updated_at || r.updatedAt || null;
+        r.introStartSec = epState.intro_cleared
+          ? null
+          : (epState.intro_start_sec ?? epMeta?.intro_start_sec ?? null);
+        r.introEndSec = epState.intro_cleared
+          ? null
+          : (epState.intro_end_sec ?? epMeta?.intro_end_sec ?? null);
+      }
+    }
+  }
+
   const posterUrl =
     recs.find((r) => r.posterDataUrl)?.posterDataUrl ||
     (first.isE2ee ? await ensureOfflineE2eePosterUrl(first) : null);
@@ -321,27 +441,39 @@ export async function buildOfflineShowData(showId) {
   };
 }
 
-export async function saveOfflineProgressLocal(episodeId, payload, e2eeNextState = null) {
+export async function saveOfflineProgressLocal(
+  episodeId,
+  payload,
+  e2eeNextState = null,
+  { queuePending = true } = {},
+) {
   const rec = savedRecords.get(episodeId);
   if (state.e2eeEnabled || rec?.isE2ee) {
-    const itemId = rec?.vaultItemId || state.activeShow?.id;
+    const itemId = rec?.vaultItemId || rec?.showId || state.activeShow?.id;
     if (!itemId || !getUserStateKey()) return null;
     const stateObj = e2eeNextState || state.vaultStateByItem.get(String(itemId));
     if (!stateObj) return null;
     const encryptedStateB64 = await encryptUserStateObject(stateObj).catch(() => null);
     if (!encryptedStateB64) return null;
-    if (rec) {
-      rec.encryptedStateB64 = encryptedStateB64;
-      await idbPut("episodes", rec).catch(() => {});
+    const itemIdStr = String(itemId);
+    for (const r of savedRecords.values()) {
+      if (String(r.vaultItemId || r.showId) === itemIdStr) {
+        r.encryptedStateB64 = encryptedStateB64;
+        await idbPut("episodes", r).catch(() => {});
+      }
     }
-    await idbPut("pendingProgress", {
-      episodeId,
-      ownerScope: getOfflineOwnerScope(),
-      isE2ee: true,
-      vaultItemId: itemId,
-      encryptedStateB64,
-      updatedAt: new Date().toISOString(),
-    }).catch(() => {});
+    if (queuePending) {
+      await idbPut("pendingProgress", {
+        episodeId,
+        ownerScope: getOfflineOwnerScope(),
+        isE2ee: true,
+        vaultItemId: itemId,
+        encryptedStateB64,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
+    } else {
+      await idbDelete("pendingProgress", episodeId).catch(() => {});
+    }
     return null;
   }
 
@@ -364,14 +496,18 @@ export async function saveOfflineProgressLocal(episodeId, payload, e2eeNextState
     await idbPut("episodes", rec).catch(() => {});
   }
 
-  await idbPut("pendingProgress", {
-    episodeId,
-    ownerScope: getOfflineOwnerScope(),
-    positionSec: pos,
-    durationSec: dur > 0 ? dur : null,
-    watched,
-    updatedAt: now,
-  }).catch(() => {});
+  if (queuePending) {
+    await idbPut("pendingProgress", {
+      episodeId,
+      ownerScope: getOfflineOwnerScope(),
+      positionSec: pos,
+      durationSec: dur > 0 ? dur : null,
+      watched,
+      updatedAt: now,
+    }).catch(() => {});
+  } else {
+    await idbDelete("pendingProgress", episodeId).catch(() => {});
+  }
 
   return rec ? toEpisodeApiObject(rec) : null;
 }
@@ -384,25 +520,109 @@ export async function syncPendingOfflineProgress() {
   if (ours.length === 0) return 0;
 
   let synced = 0;
-  for (const item of ours) {
-    try {
-      if (item.isE2ee && item.vaultItemId && item.encryptedStateB64) {
-        if (!state.e2eeEnabled) continue;
-        await api(`/api/vault/items/${encodePath(item.vaultItemId)}/state`, {
-          method: "PUT",
-          body: JSON.stringify({ encrypted_state: item.encryptedStateB64 }),
-        });
-      } else {
-        if (state.e2eeEnabled) continue;
-        await api(`/api/episodes/${encodePath(item.episodeId)}/progress`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            position_sec: item.positionSec,
-            duration_sec: item.durationSec,
-            watched: item.watched,
-          }),
-        });
+
+  if (state.e2eeEnabled) {
+    const e2eeByItem = new Map();
+    for (const row of ours) {
+      if (row.isE2ee && row.vaultItemId && row.encryptedStateB64) {
+        const key = String(row.vaultItemId);
+        if (!e2eeByItem.has(key)) e2eeByItem.set(key, []);
+        e2eeByItem.get(key).push(row);
       }
+    }
+
+    const stateKey = getUserStateKey();
+    for (const [itemId, group] of e2eeByItem.entries()) {
+      group.sort((a, b) => String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
+      try {
+        let encryptedStateToPut = group[group.length - 1].encryptedStateB64;
+        let mergedState = null;
+
+        if (stateKey) {
+          let localState = null;
+          for (const row of group) {
+            try {
+              const dec = await decryptJsonWithKey(
+                stateKey,
+                b64UrlToBytes(row.encryptedStateB64),
+                AAD_STATE,
+              );
+              localState = localState ? mergeVaultUserStates(localState, dec) : dec;
+            } catch {
+              // Skip unreadable pending row
+            }
+          }
+
+          if (localState) {
+            let serverState = null;
+            try {
+              const remote = await api(`/api/vault/items/${encodePath(itemId)}/state`);
+              if (remote?.encrypted_state) {
+                try {
+                  serverState = await decryptJsonWithKey(
+                    stateKey,
+                    b64UrlToBytes(remote.encrypted_state),
+                    AAD_STATE,
+                  );
+                } catch {
+                  serverState = null;
+                }
+              }
+            } catch (fetchErr) {
+              if (fetchErr?.status !== 404) {
+                throw fetchErr;
+              }
+            }
+
+            mergedState = mergeVaultUserStates(serverState, localState);
+            encryptedStateToPut = await encryptUserStateObject(mergedState);
+          }
+        }
+
+        await api(`/api/vault/items/${encodePath(itemId)}/state`, {
+          method: "PUT",
+          body: JSON.stringify({ encrypted_state: encryptedStateToPut }),
+        });
+
+        if (mergedState) {
+          state.vaultStateByItem.set(itemId, mergedState);
+          const entry = state.vaultItemsById.get(itemId);
+          if (entry) entry.userState = mergedState;
+        }
+        for (const r of savedRecords.values()) {
+          if (String(r.vaultItemId || r.showId) === itemId) {
+            r.encryptedStateB64 = encryptedStateToPut;
+            await idbPut("episodes", r).catch(() => {});
+          }
+        }
+        for (const row of group) {
+          await idbDelete("pendingProgress", row.episodeId).catch(() => {});
+        }
+        synced += group.length;
+      } catch (err) {
+        if (err?.status === 404) {
+          for (const row of group) {
+            await idbDelete("pendingProgress", row.episodeId).catch(() => {});
+          }
+        } else if (!err?.status) {
+          break;
+        }
+      }
+    }
+    return synced;
+  }
+
+  for (const item of ours) {
+    if (item.isE2ee) continue;
+    try {
+      await api(`/api/episodes/${encodePath(item.episodeId)}/progress`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          position_sec: item.positionSec,
+          duration_sec: item.durationSec,
+          watched: item.watched,
+        }),
+      });
       await idbDelete("pendingProgress", item.episodeId).catch(() => {});
       synced += 1;
     } catch (err) {

@@ -2,18 +2,21 @@ import {
   api,
   byId,
   clearInputs,
+  onById,
   runBusyWithError,
   setError,
+  setHidden,
   setTogglePair,
   setUnauthorizedHandler,
   showToast,
   withButtonBusy,
 } from "./utils.js";
-import { state } from "./state.js";
+import { applyAuthStatusState, clearAuthSessionState, state } from "./state.js";
 import { closeAllModals, registerModal } from "./library-modals.js";
 import {
   clearOfflineForCurrentScope,
   clearOfflineProfile,
+  getStoredOfflineProfile,
   refreshOfflineCache,
   saveOfflineProfile,
 } from "./offline.js";
@@ -35,35 +38,33 @@ import {
 } from "./auth-account.js";
 
 const AUTH_SECRET_INPUTS = [
-  "setupPasswordInput",
-  "setupConfirmInput",
-  "setupPasscodeInput",
-  "loginPasswordInput",
-  "registerPasswordInput",
-  "registerConfirmInput",
-  "registerPasscodeInput",
+  "setupPasswordInput", "setupConfirmInput", "setupPasscodeInput",
+  "loginPasswordInput", "registerPasswordInput", "registerConfirmInput", "registerPasscodeInput",
 ];
-
-let authCallbacks = {
-  onAuthenticated: async () => {},
-  onLoggedOut: () => {},
+const E2EE_SUBMIT_BTNS = ["setupSubmitBtn", "loginSubmitBtn", "registerSubmitBtn", "vaultUnlockSubmitBtn"];
+const ZERO_RECOVERY_ACKS = ["setupZeroRecoveryAck", "registerZeroRecoveryAck"];
+const LOCAL_AUTH_STATUS = {
+  auth_enabled: false,
+  e2ee_enabled: false,
+  needs_setup: false,
+  signup_enabled: false,
+  user: null,
 };
 
+let authCallbacks = { onAuthenticated: async () => {}, onLoggedOut: () => {} };
 let accountModalHandle = null;
 let authActiveTab = "login";
 let handlingUnauthorized = false;
+
+const postAuthJson = (endpoint, payload = {}) =>
+  api(endpoint, { method: "POST", skipAuthRedirect: true, body: JSON.stringify(payload) });
 
 export function isAdmin() {
   return Boolean(state.authEnabled && state.currentUser?.role === "admin");
 }
 
 function setE2eeAuthButtonsDisabled(disabled) {
-  for (const id of [
-    "setupSubmitBtn",
-    "loginSubmitBtn",
-    "registerSubmitBtn",
-    "vaultUnlockSubmitBtn",
-  ]) {
+  for (const id of E2EE_SUBMIT_BTNS) {
     const btn = byId(id);
     if (btn) btn.disabled = Boolean(disabled);
   }
@@ -72,33 +73,17 @@ function setE2eeAuthButtonsDisabled(disabled) {
 export async function checkAuthStatus() {
   try {
     const res = await api("/api/auth/status", { skipAuthRedirect: true });
-    state.authEnabled = Boolean(res.auth_enabled);
-    state.e2eeEnabled = Boolean(res.e2ee_enabled);
-    state.needsSetup = Boolean(res.needs_setup);
-    state.signupEnabled = Boolean(res.signup_enabled);
-    state.currentUser = res.user || null;
-    state.cryptoBundle = res.crypto_bundle || null;
+    applyAuthStatusState(res);
     state.vaultUnlocked = state.e2eeEnabled ? isVaultUnlocked() : false;
-    saveOfflineProfile(state.authEnabled, state.currentUser);
+    saveOfflineProfile(state.authEnabled, state.currentUser, state.e2eeEnabled, state.cryptoBundle);
     return res;
   } catch (err) {
     // 404 or missing endpoint means standard local notflix without auth
     if (err.status === 404) {
-      state.authEnabled = false;
-      state.e2eeEnabled = false;
+      applyAuthStatusState(LOCAL_AUTH_STATUS);
       state.vaultUnlocked = false;
-      state.cryptoBundle = null;
-      state.needsSetup = false;
-      state.signupEnabled = false;
-      state.currentUser = null;
-      saveOfflineProfile(false, null);
-      return {
-        auth_enabled: false,
-        e2ee_enabled: false,
-        needs_setup: false,
-        signup_enabled: false,
-        user: null,
-      };
+      saveOfflineProfile(false, null, false, null);
+      return { ...LOCAL_AUTH_STATUS };
     }
     throw err;
   }
@@ -109,22 +94,18 @@ export function applyServerModeUI() {
   const e2eeOn = Boolean(state.authEnabled && state.e2eeEnabled);
   const insecureE2ee = e2eeOn && !checkSecureContext();
 
-  byId("authE2eeBadge")?.classList.toggle("hidden", !e2eeOn);
+  setHidden(["authE2eeBadge", "setupZeroRecoveryBox", "registerZeroRecoveryBox", "lockVaultBtn"], !e2eeOn);
   byId("httpsRequiredBanner")?.classList.toggle("hidden", !insecureE2ee);
-  byId("setupZeroRecoveryBox")?.classList.toggle("hidden", !e2eeOn);
-  byId("registerZeroRecoveryBox")?.classList.toggle("hidden", !e2eeOn);
-  byId("lockVaultBtn")?.classList.toggle("hidden", !e2eeOn);
   byId("adminAddUserForm")?.classList.toggle("hidden", e2eeOn);
 
-  const setupAck = byId("setupZeroRecoveryAck");
-  if (setupAck) setupAck.required = e2eeOn;
-  const regAck = byId("registerZeroRecoveryAck");
-  if (regAck) regAck.required = e2eeOn;
+  for (const id of ZERO_RECOVERY_ACKS) {
+    const ack = byId(id);
+    if (ack) ack.required = e2eeOn;
+  }
   setE2eeAuthButtonsDisabled(insecureE2ee);
 
   if (!state.authEnabled) {
-    accountBtn?.classList.add("hidden");
-    byId("syncKeysBanner")?.classList.add("hidden");
+    setHidden(["accountBtn", "syncKeysBanner"], true);
     return;
   }
 
@@ -166,10 +147,8 @@ function syncAuthGateForms() {
 
   if (state.needsSetup) {
     subtitle.textContent = "Set up your server admin account to get started.";
-    tabs.classList.add("hidden");
+    setHidden(["authTabs", "authLoginForm", "authRegisterForm"], true);
     setupForm.classList.remove("hidden");
-    loginForm.classList.add("hidden");
-    registerForm.classList.add("hidden");
     byId("setupUsernameInput")?.focus();
     return;
   }
@@ -203,10 +182,10 @@ function hideAuthGate() {
   setError("authError", "");
   byId("authGate")?.classList.add("hidden");
   clearInputs(AUTH_SECRET_INPUTS);
-  const setupAck = byId("setupZeroRecoveryAck");
-  if (setupAck) setupAck.checked = false;
-  const regAck = byId("registerZeroRecoveryAck");
-  if (regAck) regAck.checked = false;
+  for (const id of ZERO_RECOVERY_ACKS) {
+    const ack = byId(id);
+    if (ack) ack.checked = false;
+  }
 }
 
 export function showVaultUnlockGate(errorMessage = "") {
@@ -221,9 +200,7 @@ export function showVaultUnlockGate(errorMessage = "") {
   const insecure = !checkSecureContext();
   setError(
     "vaultUnlockError",
-    insecure
-      ? "HTTPS or localhost is required for WebCrypto end-to-end encryption."
-      : errorMessage,
+    insecure ? "HTTPS or localhost is required for WebCrypto end-to-end encryption." : errorMessage,
   );
   const submitBtn = byId("vaultUnlockSubmitBtn");
   if (submitBtn) submitBtn.disabled = insecure;
@@ -239,12 +216,10 @@ export function hideVaultUnlockGate() {
 
 async function finishAuthenticatedSession(res, onSuccess) {
   state.currentUser = res.user;
-  if (res.crypto_bundle) {
-    state.cryptoBundle = res.crypto_bundle;
-  }
+  if (res.crypto_bundle) state.cryptoBundle = res.crypto_bundle;
   state.vaultUnlocked = state.e2eeEnabled ? isVaultUnlocked() : false;
   handlingUnauthorized = false;
-  saveOfflineProfile(state.authEnabled, state.currentUser);
+  saveOfflineProfile(state.authEnabled, state.currentUser, state.e2eeEnabled, state.cryptoBundle);
   await refreshOfflineCache();
   onSuccess?.(res);
   hideAuthGate();
@@ -255,13 +230,35 @@ async function finishAuthenticatedSession(res, onSuccess) {
 
 async function submitAuthAction({ btnId, busyLabel, endpoint, payload, onSuccess }) {
   await runBusyWithError(byId(btnId), busyLabel, "authError", async () => {
-    const res = await api(endpoint, {
-      method: "POST",
-      skipAuthRedirect: true,
-      body: JSON.stringify(payload),
-    });
+    const res = await postAuthJson(endpoint, payload);
     await finishAuthenticatedSession(res, onSuccess);
   });
+}
+
+function ensureSecureE2eeContext(errorId = "authError") {
+  if (checkSecureContext()) return true;
+  setError(errorId, "HTTPS or localhost is required for WebCrypto E2EE.");
+  return false;
+}
+
+async function submitNewAccount({ btnId, ackId, busyLabel, endpoint, password, basePayload, onSuccess }) {
+  if (state.e2eeEnabled) {
+    if (!ensureSecureE2eeContext()) return;
+    if (!byId(ackId)?.checked) {
+      setError("authError", "Please acknowledge that there is no password recovery.");
+      return;
+    }
+    await runBusyWithError(byId(btnId), "Generating PQ Keys…", "authError", async () => {
+      const material = await createNewUserCryptoMaterial(password);
+      const res = await postAuthJson(endpoint, { ...basePayload, ...material });
+      state.cryptoBundle = res.crypto_bundle || null;
+      state.vaultUnlocked = isVaultUnlocked();
+      await finishAuthenticatedSession(res, onSuccess);
+    });
+    return;
+  }
+
+  await submitAuthAction({ btnId, busyLabel, endpoint, payload: { ...basePayload, password }, onSuccess });
 }
 
 async function handleSetupSubmit(ev) {
@@ -271,54 +268,28 @@ async function handleSetupSubmit(ev) {
   const confirm = byId("setupConfirmInput").value;
   const signupPasscode = byId("setupPasscodeInput").value.trim();
 
-  const errMsg = !username
-    ? "Please enter an admin username."
-    : validateNewPassword(password, confirm);
+  const errMsg = !username ? "Please enter an admin username." : validateNewPassword(password, confirm);
   if (errMsg) {
     setError("authError", errMsg);
     return;
   }
 
-  if (state.e2eeEnabled) {
-    if (!checkSecureContext()) {
-      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
-      return;
-    }
-    if (!byId("setupZeroRecoveryAck")?.checked) {
-      setError("authError", "Please acknowledge that there is no password recovery.");
-      return;
-    }
-    await runBusyWithError(byId("setupSubmitBtn"), "Generating PQ Keys…", "authError", async () => {
-      const material = await createNewUserCryptoMaterial(password);
-      const res = await api("/api/auth/setup", {
-        method: "POST",
-        skipAuthRedirect: true,
-        body: JSON.stringify({
-          username,
-          ...material,
-          signup_passcode: signupPasscode,
-        }),
-      });
-      state.cryptoBundle = res.crypto_bundle || null;
-      state.vaultUnlocked = isVaultUnlocked();
-      await finishAuthenticatedSession(res, (data) => {
-        state.needsSetup = false;
-        state.signupEnabled = Boolean(data.signup_enabled);
-        showToast(`Welcome, ${data.user.username}! E2EE admin vault is ready.`, "success");
-      });
-    });
-    return;
-  }
-
-  await submitAuthAction({
+  await submitNewAccount({
     btnId: "setupSubmitBtn",
+    ackId: "setupZeroRecoveryAck",
     busyLabel: "Creating Admin…",
     endpoint: "/api/auth/setup",
-    payload: { username, password, signup_passcode: signupPasscode },
-    onSuccess: (res) => {
+    password,
+    basePayload: { username, signup_passcode: signupPasscode },
+    onSuccess: (data) => {
       state.needsSetup = false;
-      state.signupEnabled = Boolean(res.signup_enabled);
-      showToast(`Welcome, ${res.user.username}! Server admin is ready.`, "success");
+      state.signupEnabled = Boolean(data.signup_enabled);
+      showToast(
+        state.e2eeEnabled
+          ? `Welcome, ${data.user.username}! E2EE admin vault is ready.`
+          : `Welcome, ${data.user.username}! Server admin is ready.`,
+        "success",
+      );
     },
   });
 }
@@ -334,25 +305,17 @@ async function handleLoginSubmit(ev) {
   }
 
   if (state.e2eeEnabled) {
-    if (!checkSecureContext()) {
-      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
-      return;
-    }
+    if (!ensureSecureE2eeContext()) return;
     await runBusyWithError(byId("loginSubmitBtn"), "Unlocking…", "authError", async () => {
-      const kdfRes = await api(
-        `/api/auth/kdf-params?username=${encodeURIComponent(username)}`,
-        { skipAuthRedirect: true },
-      );
+      const kdfRes = await api(`/api/auth/kdf-params?username=${encodeURIComponent(username)}`, {
+        skipAuthRedirect: true,
+      });
       const { authSecret } = await derivePasswordKeys(
         password,
         kdfRes.kdf_salt,
         parseKdfParams(kdfRes.kdf_params),
       );
-      const res = await api("/api/auth/login", {
-        method: "POST",
-        skipAuthRedirect: true,
-        body: JSON.stringify({ username, auth_secret: authSecret }),
-      });
+      const res = await postAuthJson("/api/auth/login", { username, auth_secret: authSecret });
       await unlockVault({ password, cryptoBundle: res.crypto_bundle });
       state.cryptoBundle = res.crypto_bundle || null;
       state.vaultUnlocked = true;
@@ -385,46 +348,14 @@ async function handleRegisterSubmit(ev) {
     return;
   }
 
-  if (state.e2eeEnabled) {
-    if (!checkSecureContext()) {
-      setError("authError", "HTTPS or localhost is required for WebCrypto E2EE.");
-      return;
-    }
-    if (!byId("registerZeroRecoveryAck")?.checked) {
-      setError("authError", "Please acknowledge that there is no password recovery.");
-      return;
-    }
-    await runBusyWithError(
-      byId("registerSubmitBtn"),
-      "Generating PQ Keys…",
-      "authError",
-      async () => {
-        const material = await createNewUserCryptoMaterial(password);
-        const res = await api("/api/auth/register", {
-          method: "POST",
-          skipAuthRedirect: true,
-          body: JSON.stringify({
-            username,
-            passcode,
-            ...material,
-          }),
-        });
-        state.cryptoBundle = res.crypto_bundle || null;
-        state.vaultUnlocked = isVaultUnlocked();
-        await finishAuthenticatedSession(res, (data) => {
-          showToast(`Account created — welcome, ${data.user.username}!`, "success");
-        });
-      },
-    );
-    return;
-  }
-
-  await submitAuthAction({
+  await submitNewAccount({
     btnId: "registerSubmitBtn",
+    ackId: "registerZeroRecoveryAck",
     busyLabel: "Creating Account…",
     endpoint: "/api/auth/register",
-    payload: { username, password, passcode },
-    onSuccess: (res) => showToast(`Account created — welcome, ${res.user.username}!`, "success"),
+    password,
+    basePayload: { username, passcode },
+    onSuccess: (data) => showToast(`Account created — welcome, ${data.user.username}!`, "success"),
   });
 }
 
@@ -435,40 +366,40 @@ async function handleVaultUnlockSubmit(ev) {
     setError("vaultUnlockError", "Please enter your vault password.");
     return;
   }
-  if (!checkSecureContext()) {
-    setError("vaultUnlockError", "HTTPS or localhost is required for WebCrypto E2EE.");
-    return;
-  }
+  if (!ensureSecureE2eeContext("vaultUnlockError")) return;
 
-  await runBusyWithError(
-    byId("vaultUnlockSubmitBtn"),
-    "Unlocking…",
-    "vaultUnlockError",
-    async () => {
-      if (!state.cryptoBundle) {
+  await runBusyWithError(byId("vaultUnlockSubmitBtn"), "Unlocking…", "vaultUnlockError", async () => {
+    if (!state.cryptoBundle) {
+      if (state.offlineMode) {
+        state.cryptoBundle = getStoredOfflineProfile()?.cryptoBundle || null;
+      } else {
         await checkAuthStatus();
       }
-      if (!state.cryptoBundle) {
-        clearSessionUI("Session expired. Please sign in again.");
+    }
+    if (!state.cryptoBundle) {
+      if (state.offlineMode) {
+        setError(
+          "vaultUnlockError",
+          "Offline vault key bundle is unavailable. Reconnect once to refresh your offline profile.",
+        );
         return;
       }
-      await unlockVault({ password, cryptoBundle: state.cryptoBundle });
-      state.vaultUnlocked = true;
-      hideVaultUnlockGate();
-      applyServerModeUI();
-      await authCallbacks.onAuthenticated();
-    },
-  );
+      clearSessionUI("Session expired. Please sign in again.");
+      return;
+    }
+    await unlockVault({ password, cryptoBundle: state.cryptoBundle });
+    state.vaultUnlocked = true;
+    hideVaultUnlockGate();
+    applyServerModeUI();
+    await authCallbacks.onAuthenticated();
+  });
 }
 
 function clearSessionUI(errorMessage = "") {
   closeAllModals({ force: true });
   lockVault();
   clearVaultState();
-  state.vaultUnlocked = false;
-  state.cryptoBundle = null;
-  state.currentUser = null;
-  state.shows = [];
+  clearAuthSessionState();
   hideVaultUnlockGate();
   applyServerModeUI();
   authCallbacks.onLoggedOut();
@@ -494,12 +425,19 @@ async function handleSignOut(btnId = "signOutBtn") {
     await clearOfflineForCurrentScope().catch(() => {});
     clearOfflineProfile();
     try {
-      await api("/api/auth/logout", { method: "POST", skipAuthRedirect: true, body: "{}" });
+      await postAuthJson("/api/auth/logout");
     } catch {
       // Clear local session regardless
     }
     clearSessionUI();
   });
+}
+
+function switchAuthTab(tab) {
+  if (tab === "register" && !state.signupEnabled) return;
+  authActiveTab = tab;
+  setError("authError", "");
+  syncAuthGateForms();
 }
 
 export function initAuth(hooks = {}) {
@@ -508,9 +446,7 @@ export function initAuth(hooks = {}) {
   accountModalHandle = registerModal({
     backdropId: "accountModalBackdrop",
     closeIds: ["closeAccountModalBtn"],
-    onClose: () => {
-      resetAdminUiState();
-    },
+    onClose: resetAdminUiState,
   });
 
   setUnauthorizedHandler(() => {
@@ -519,30 +455,15 @@ export function initAuth(hooks = {}) {
     clearSessionUI("Session expired. Please sign in again.");
   });
 
-  byId("authTabLogin")?.addEventListener("click", () => {
-    authActiveTab = "login";
-    setError("authError", "");
-    syncAuthGateForms();
-  });
-  byId("authTabRegister")?.addEventListener("click", () => {
-    if (!state.signupEnabled) return;
-    authActiveTab = "register";
-    setError("authError", "");
-    syncAuthGateForms();
-  });
+  onById("authTabLogin", "click", () => switchAuthTab("login"));
+  onById("authTabRegister", "click", () => switchAuthTab("register"));
+  onById("authSetupForm", "submit", handleSetupSubmit);
+  onById("authLoginForm", "submit", handleLoginSubmit);
+  onById("authRegisterForm", "submit", handleRegisterSubmit);
+  onById("vaultUnlockForm", "submit", handleVaultUnlockSubmit);
+  onById("vaultUnlockSignOutBtn", "click", () => handleSignOut("vaultUnlockSignOutBtn"));
 
-  byId("authSetupForm")?.addEventListener("submit", handleSetupSubmit);
-  byId("authLoginForm")?.addEventListener("submit", handleLoginSubmit);
-  byId("authRegisterForm")?.addEventListener("submit", handleRegisterSubmit);
-  byId("vaultUnlockForm")?.addEventListener("submit", handleVaultUnlockSubmit);
-  byId("vaultUnlockSignOutBtn")?.addEventListener("click", () =>
-    handleSignOut("vaultUnlockSignOutBtn"),
-  );
-
-  initAdminPanel({
-    checkAuthStatus,
-    onProfileUpdated: renderProfileSummary,
-  });
+  initAdminPanel({ checkAuthStatus, onProfileUpdated: renderProfileSummary });
 
   initAccountModal({
     isAdmin,

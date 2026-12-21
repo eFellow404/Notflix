@@ -1,9 +1,7 @@
 // Watch-view player facade: show/episode lifecycle, autoplay countdown, video events, and actions.
 
 import {
-  api,
   byId,
-  encodePath,
   hasValidOutro,
   setHidden,
   showToast,
@@ -13,9 +11,12 @@ import {
   getEffectiveDuration,
   getEffectiveTime,
   getEpisodeById,
+  resetEpisodePlaybackState,
+  setActiveShowData,
   setLinkedList,
   state,
 } from "./state.js";
+import { getMediaProvider, getProviderCapabilities } from "./provider.js";
 import {
   hideSkipIntro,
   refreshIntroUI,
@@ -32,7 +33,6 @@ import {
   updateAudioButtonUI,
 } from "./player-tracks.js";
 import {
-  buildOfflineShowData,
   getDownloadStatus,
   toggleEpisodeOfflineAction,
   triggerFileDownload,
@@ -59,7 +59,6 @@ import {
   saveCurrentProgress,
   snapshotProgressPayload,
 } from "./player-progress.js";
-import { buildVaultShowData, setVaultCurrentEpisode } from "./vault-api.js";
 
 export { saveCurrentProgress, updatePlayerControlsUI };
 
@@ -111,6 +110,7 @@ export function updateCurrentEpisodeOfflineUI() {
     return;
   }
 
+  const caps = getProviderCapabilities();
   const status = getDownloadStatus(ep.id);
   btn.classList.remove("is-on", "is-saved", "is-downloading", "hidden");
   if (status?.state === "downloading" || status?.state === "queued") {
@@ -124,7 +124,7 @@ export function updateCurrentEpisodeOfflineUI() {
     btn.classList.add("is-on");
     btn.textContent = "✓ Saved Offline";
     btn.title = "Saved for offline playback (click to manage offline downloads)";
-  } else if (state.offlineMode) {
+  } else if (!caps.canSaveOffline) {
     btn.classList.add("hidden");
   } else {
     btn.textContent = "↓ Save Offline";
@@ -132,7 +132,7 @@ export function updateCurrentEpisodeOfflineUI() {
   }
 
   if (dlBtn) {
-    dlBtn.classList.toggle("hidden", state.offlineMode && status?.state !== "saved");
+    dlBtn.classList.toggle("hidden", !caps.canSaveOffline && status?.state !== "saved");
   }
 }
 
@@ -232,16 +232,9 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
     startAt = nearEnd ? 0 : canonical.position_sec;
   }
 
-  Object.assign(state, {
-    currentEpisode: canonical,
-    upNextDismissedFor: null,
-    autoPlayOnLoad: autoPlay,
-    remuxMode: false,
-    remuxOffsetSec: 0,
-    pendingRemuxSeekSec: null,
-    audioTracks: [],
-    activeAudioIndex: 0,
-    needsRemuxHint: false,
+  resetEpisodePlaybackState({
+    episode: canonical,
+    autoPlay,
     pendingSeekSec: startAt,
   });
   clearVideoSubtitles();
@@ -292,20 +285,17 @@ export function loadEpisode(episode, { autoPlay = true } = {}) {
 
 export async function openShow(showId, opts = {}) {
   try {
-    const encodedId = encodePath(showId);
-    const data = state.offlineMode
-      ? await buildOfflineShowData(showId)
-      : state.e2eeEnabled
-        ? await buildVaultShowData(showId)
-        : await api(`/api/shows/${encodedId}?autosync=1`);
-    state.activeShow = data.show;
-    setLinkedList(data.linked_list);
+    const provider = getMediaProvider();
+    const data = await provider.openShow(showId, {
+      advanceNextImmediately: Boolean(opts.advanceNextImmediately),
+    });
+    setActiveShowData(data.show, data.linked_list);
 
     const isMovie = isMovieMode();
     const { watchView, toggleShortcutsBtn } = getDom();
     watchView?.classList.toggle("movie-mode", isMovie);
-    watchView?.classList.toggle("offline-mode", state.offlineMode);
-    setHidden(["toggleIntroEditorBtn", "detectIntrosBtn"], state.offlineMode);
+    watchView?.classList.toggle("offline-mode", provider.mode === "offline");
+    setHidden(["toggleIntroEditorBtn", "detectIntrosBtn"], !provider.capabilities.canEditIntro);
     resetSidebarFilters();
     setHidden(["shortcutsPanel"], true);
     toggleShortcutsBtn?.setAttribute("aria-expanded", "false");
@@ -319,18 +309,8 @@ export async function openShow(showId, opts = {}) {
       }
     }
 
-    if (!state.offlineMode && data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
+    if (data.diff && (data.diff.added > 0 || data.diff.removed > 0)) {
       showToast(`Folder updated: +${data.diff.added} / -${data.diff.removed} files`, "success");
-    }
-
-    if (!state.offlineMode && !state.e2eeEnabled && opts.advanceNextImmediately && !isMovie) {
-      const nextData = await api(`/api/shows/${encodedId}/next`, { method: "POST", body: "{}" });
-      setLinkedList(nextData.linked_list);
-    } else if (state.e2eeEnabled && !state.offlineMode && opts.advanceNextImmediately && !isMovie) {
-      const curEp = getEpisodeById(state.linkedList.current_id);
-      if (curEp?.next_id) {
-        state.linkedList.current_id = curEp.next_id;
-      }
     }
 
     const current =
@@ -347,7 +327,7 @@ export async function openShow(showId, opts = {}) {
     loadEpisode(current, { autoPlay: Boolean(opts.autoPlay) });
 
     const eps = state.linkedList.episodes || [];
-    if (!state.offlineMode && !state.e2eeEnabled && !isMovie && eps.length >= 2) {
+    if (provider.capabilities.canDetectIntros && !isMovie && eps.length >= 2) {
       syncIntroScanStatus(state.activeShow.id);
     }
   } catch (err) {
@@ -361,29 +341,16 @@ async function stepEpisode(direction) {
   cancelAutoplayCountdown();
   await saveCurrentProgress({ immediate: true });
   const isNext = direction === "next";
-  if (state.offlineMode || state.e2eeEnabled) {
-    const targetId = isNext ? state.currentEpisode?.next_id : state.currentEpisode?.prev_id;
-    const target = getEpisodeById(targetId);
-    if (!target) {
-      showToast(
-        isNext ? "You've reached the last episode of this show." : "Already at the first episode."
-      );
-      return;
-    }
-    if (state.linkedList) state.linkedList.current_id = target.id;
-    if (state.e2eeEnabled && !state.offlineMode && state.activeShow?.id) {
-      void setVaultCurrentEpisode(state.activeShow.id, target.id).catch(() => {});
-    }
-    loadEpisode(target, { autoPlay: true });
-    return;
-  }
   try {
-    const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/${direction}`, {
-      method: "POST",
-      body: "{}",
-    });
-    setLinkedList(res.linked_list);
-    if (!res.episode) {
+    const res = await getMediaProvider().stepEpisode(
+      state.activeShow.id,
+      direction,
+      state.currentEpisode
+    );
+    if (res?.linked_list) {
+      setLinkedList(res.linked_list);
+    }
+    if (!res?.episode) {
       showToast(
         isNext ? "You've reached the last episode of this show." : "Already at the first episode."
       );
@@ -553,11 +520,12 @@ function onVideoError() {
   const ep = state.currentEpisode;
   if (!ep || !playerErrorBanner || !playerErrorMsg) return;
   playerErrorBanner.classList.remove("hidden");
+  const caps = getProviderCapabilities();
   playerErrorMsg.textContent =
     "Your browser could not natively decode this video's codec (common with raw .vob, .avi, or AC3 audio). " +
-    (state.e2eeEnabled
+    (caps.usesVaultAuth
       ? "Convert or remux to H.264/AAC .mp4 before uploading for zero-knowledge browser playback."
-      : state.ffmpegAvailable
+      : caps.canServerRemux
         ? "Click Fix Audio (Remux) to stream browser-compatible audio."
         : "Convert or remux to H.264/AAC .mp4 for direct browser playback.");
 }

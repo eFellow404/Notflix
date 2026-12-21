@@ -216,7 +216,10 @@ pub(super) async fn handle_fallback(State(state): State<AppState>, uri: Uri) -> 
     if raw_path.contains("..") || raw_path.contains('\\') || raw_path.contains('\0') {
         return NotflixError::Forbidden("Forbidden path".to_string()).into_response();
     }
-    if raw_path.starts_with("/api/") {
+    if raw_path.starts_with("/api/")
+        || raw_path.starts_with("/e2ee-media/")
+        || raw_path.starts_with("/offline-media/")
+    {
         return NotflixError::NotFound("Endpoint not found".to_string()).into_response();
     }
     serve_static(&state, raw_path, false, true)

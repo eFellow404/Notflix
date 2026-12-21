@@ -1,9 +1,18 @@
-// Browser-side file ordering, subtitle conversion, container probing, video thumbnails,
-// storyboard sprites, and direct TVMaze poster lookup via wasm-worker.js, <video>, and <canvas>.
+// Browser-side file ordering, subtitle conversion, video thumbnails, storyboard sprites,
+// and direct TVMaze poster lookup via wasm-worker.js, <video>, and <canvas>.
 
 import { wasmCall } from "./crypto.js";
 
-const HEADER_SLICE_BYTES = 2 * 1024 * 1024; // 2 MiB head/tail container probe
+export {
+  extractRemoteMkvSections,
+  extractRemoteMp4Moov,
+  findMp4MoovBox,
+  inspectVideoHeader,
+  parseMkvSeekHeadOffsets,
+  sniffContainerExt,
+  wrapMkvElement,
+} from "./container-probe.js";
+
 const MAX_POSTER_BYTES = 8 * 1024 * 1024; // 8 MiB
 const VIDEO_EVENT_TIMEOUT_MS = 15000;
 
@@ -34,81 +43,6 @@ export async function convertSubtitleFileToVtt(file, videoRelPath, subRelPath) {
     format: "vtt",
     vttText: typeof vttText === "string" ? vttText : String(vttText ?? ""),
   };
-}
-
-// ---------------------------------------------------------------------------
-// Container header probe (audio codecs + chapters)
-// ---------------------------------------------------------------------------
-
-function extractExt(name) {
-  const match = String(name || "").match(/\.([a-z0-9]{1,8})$/i);
-  return match ? match[1].toLowerCase() : "mp4";
-}
-
-function normalizeAudioTracks(raw) {
-  if (Array.isArray(raw)) return raw;
-  if (Array.isArray(raw?.tracks)) return raw.tracks;
-  if (Array.isArray(raw?.audio_tracks)) return raw.audio_tracks;
-  return [];
-}
-
-function normalizeChapters(raw) {
-  if (Array.isArray(raw)) return raw;
-  if (Array.isArray(raw?.chapters)) return raw.chapters;
-  return [];
-}
-
-export async function inspectVideoHeader(file) {
-  if (!file || typeof file.slice !== "function") {
-    return { audioTracks: [], needsRemuxHint: false, chapters: [] };
-  }
-  const ext = extractExt(file.name);
-  const size = file.size || 0;
-  const headEnd = Math.min(HEADER_SLICE_BYTES, size);
-  const headBytes = new Uint8Array(await file.slice(0, headEnd).arrayBuffer());
-
-  let [rawAudio, rawChapters] = await Promise.all([
-    wasmCall("inspectAudioCodecs", { bytes: headBytes, ext }).catch(() => []),
-    wasmCall("extractChapters", { bytes: headBytes, ext }).catch(() => []),
-  ]);
-
-  let audioTracks = normalizeAudioTracks(rawAudio);
-  let chapters = normalizeChapters(rawChapters);
-
-  // MP4 files often place `moov` (tracks + chapters) at the end of the file.
-  if (size > HEADER_SLICE_BYTES && (audioTracks.length === 0 || chapters.length === 0)) {
-    const tailStart = Math.max(headEnd, size - HEADER_SLICE_BYTES);
-    if (tailStart < size) {
-      const tailBytes = new Uint8Array(await file.slice(tailStart, size).arrayBuffer());
-      const tasks = [];
-      if (audioTracks.length === 0) {
-        tasks.push(
-          wasmCall("inspectAudioCodecs", { bytes: tailBytes, ext })
-            .then((r) => {
-              const tracks = normalizeAudioTracks(r);
-              if (tracks.length > 0) audioTracks = tracks;
-            })
-            .catch(() => {}),
-        );
-      }
-      if (chapters.length === 0) {
-        tasks.push(
-          wasmCall("extractChapters", { bytes: tailBytes, ext })
-            .then((r) => {
-              const ch = normalizeChapters(r);
-              if (ch.length > 0) chapters = ch;
-            })
-            .catch(() => {}),
-        );
-      }
-      await Promise.all(tasks);
-    }
-  }
-
-  const needsRemuxHint = audioTracks.some(
-    (t) => t && (t.browser_compatible === false || t.needs_remux === true),
-  );
-  return { audioTracks, needsRemuxHint, chapters };
 }
 
 // ---------------------------------------------------------------------------
@@ -155,10 +89,37 @@ function waitForVideoEvent(video, eventName, timeoutMs = VIDEO_EVENT_TIMEOUT_MS)
 }
 
 export async function seekVideoTo(video, targetSec) {
-  const clamped = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
-  if (Math.abs(video.currentTime - clamped) < 0.05 && video.readyState >= 2) {
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  const raw = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
+  const clamped = duration > 0 ? Math.min(raw, Math.max(0, duration - 0.05)) : raw;
+
+  if (Math.abs(video.currentTime - clamped) < 0.05) {
+    if (video.readyState >= 2) {
+      return;
+    }
+    try {
+      await waitForVideoEvent(video, "loadeddata", 5000);
+      if (video.readyState >= 2) {
+        return;
+      }
+    } catch {
+      // Fall back to a tiny forward nudge if loadeddata did not fire.
+    }
+    if (video.readyState >= 2) {
+      return;
+    }
+    const nudgeTarget =
+      duration > 0
+        ? Math.min(clamped + 0.05, Math.max(0, duration - 0.01))
+        : clamped + 0.05;
+    if (Math.abs(video.currentTime - nudgeTarget) >= 0.005) {
+      const nudged = waitForVideoEvent(video, "seeked");
+      video.currentTime = nudgeTarget;
+      await nudged;
+    }
     return;
   }
+
   const promise = waitForVideoEvent(video, "seeked");
   video.currentTime = clamped;
   await promise;

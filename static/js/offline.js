@@ -2,6 +2,7 @@
 
 import { byId, createProgressTrack, el, formatBytes, onById, showToast } from "./utils.js";
 import { state } from "./state.js";
+import { isVaultUnlocked } from "./crypto.js";
 import { registerModal } from "./library-modals.js";
 import {
   clearOfflineForCurrentScope,
@@ -34,6 +35,7 @@ import {
 import {
   buildOfflineLibraryShows,
   buildOfflineShowData,
+  decodeOfflineE2eeRecord,
   resolveOfflinePlaybackSource,
   saveOfflineProgressLocal,
   syncPendingOfflineProgress,
@@ -47,6 +49,7 @@ export {
   clearOfflineForCurrentScope,
   clearOfflineForScope,
   clearOfflineProfile,
+  decodeOfflineE2eeRecord,
   getDownloadStatus,
   getOfflineCount,
   getOfflineOwnerScope,
@@ -66,13 +69,22 @@ export {
 };
 
 let offlineModalHandle = null;
+const decodedOfflineMetaCache = new Map();
+const failedOfflineMetaDecodeIds = new Set();
+let offlineMetaDecodeInFlight = false;
 let offlineCallbacks = {
   onOfflineChanged: () => {},
   onPlayOfflineEpisode: async () => {},
 };
 
+function clearDecodedOfflineMetaCache() {
+  decodedOfflineMetaCache.clear();
+  failedOfflineMetaDecodeIds.clear();
+}
+
 export async function clearAllOfflineForCurrentScope() {
   cancelAllDownloads();
+  clearDecodedOfflineMetaCache();
   await clearOfflineForCurrentScope();
 }
 
@@ -187,9 +199,17 @@ async function renderStorageUsage() {
 }
 
 function renderSavedGroup(showId, recs) {
-  const firstDecoded = recs[0].isE2ee ? state.vaultItemsById.get(showId)?.metadata : null;
+  const firstDecoded = recs[0].isE2ee
+    ? state.vaultItemsById.get(String(showId))?.metadata || null
+    : null;
+  const firstCached = recs[0].isE2ee
+    ? recs.map((r) => decodedOfflineMetaCache.get(r.id)).find(Boolean) || null
+    : null;
   const showName =
-    firstDecoded?.name || recs[0].showName || (recs[0].isE2ee ? "Encrypted Media" : "Offline Media");
+    firstDecoded?.name ||
+    firstCached?.showName ||
+    recs[0].showName ||
+    (recs[0].isE2ee ? "Encrypted Media" : "Offline Media");
   const totalBytes = recs.reduce((acc, r) => acc + (r.sizeBytes || 0), 0);
   const groupBox = el(
     "div",
@@ -207,9 +227,12 @@ function renderSavedGroup(showId, recs) {
       rec.isE2ee && Array.isArray(firstDecoded?.episodes)
         ? firstDecoded.episodes.find((e) => e.id === rec.id)
         : null;
-    const mediaType = firstDecoded?.media_type || rec.mediaType || "tv";
-    const displayCode = epDecoded?.display_code || rec.displayCode || (rec.isE2ee ? "E2EE" : "EP");
-    const title = epDecoded?.title || rec.title || (rec.isE2ee ? "Encrypted Episode" : "Episode");
+    const epCached = rec.isE2ee ? decodedOfflineMetaCache.get(rec.id) || null : null;
+    const mediaType = firstDecoded?.media_type || epCached?.mediaType || rec.mediaType || "tv";
+    const displayCode =
+      epDecoded?.display_code || epCached?.displayCode || rec.displayCode || (rec.isE2ee ? "E2EE" : "EP");
+    const title =
+      epDecoded?.title || epCached?.title || rec.title || (rec.isE2ee ? "Encrypted Episode" : "Episode");
     const label = mediaType === "movie" ? showName || title : `${displayCode} · ${title}`;
     groupBox.appendChild(
       el(
@@ -260,7 +283,58 @@ function renderSavedGroup(showId, recs) {
   return groupBox;
 }
 
+function hydrateMissingOfflineE2eeMetadata() {
+  if (!state.e2eeEnabled || !isVaultUnlocked() || offlineMetaDecodeInFlight) return;
+  const missing = [];
+  for (const rec of savedRecords.values()) {
+    if (!rec.isE2ee) continue;
+    const showId = String(rec.vaultItemId || rec.showId || "");
+    if (state.vaultItemsById.get(showId)?.metadata) continue;
+    if (decodedOfflineMetaCache.has(rec.id) || failedOfflineMetaDecodeIds.has(rec.id)) continue;
+    missing.push(rec);
+  }
+  if (missing.length === 0) return;
+
+  offlineMetaDecodeInFlight = true;
+  void (async () => {
+    let decodedAny = false;
+    try {
+      for (const rec of missing) {
+        if (!isVaultUnlocked()) {
+          clearDecodedOfflineMetaCache();
+          return;
+        }
+        try {
+          const decoded = await decodeOfflineE2eeRecord(rec);
+          if (decoded?._meta) {
+            decodedOfflineMetaCache.set(rec.id, {
+              showName: decoded.showName,
+              mediaType: decoded.mediaType,
+              displayCode: decoded.displayCode,
+              title: decoded.title,
+              filename: decoded.filename,
+            });
+            decodedAny = true;
+          } else {
+            failedOfflineMetaDecodeIds.add(rec.id);
+          }
+        } catch {
+          failedOfflineMetaDecodeIds.add(rec.id);
+        }
+      }
+    } finally {
+      offlineMetaDecodeInFlight = false;
+    }
+    if (decodedAny && offlineModalHandle?.isOpen()) {
+      renderOfflineModal();
+    }
+  })();
+}
+
 export function renderOfflineModal() {
+  if (!isVaultUnlocked() && (decodedOfflineMetaCache.size > 0 || failedOfflineMetaDecodeIds.size > 0)) {
+    clearDecodedOfflineMetaCache();
+  }
   if (!offlineModalHandle?.isOpen()) return;
   const connBadge = byId("offlineConnBadge");
   if (connBadge) {
@@ -293,6 +367,7 @@ export function renderOfflineModal() {
     frag.appendChild(renderSavedGroup(showId, recs));
   }
   listEl.replaceChildren(frag);
+  hydrateMissingOfflineE2eeMetadata();
 }
 
 export function openOfflineModal() {
@@ -301,6 +376,16 @@ export function openOfflineModal() {
 }
 
 function handleOfflineChanged() {
+  if (!isVaultUnlocked()) {
+    clearDecodedOfflineMetaCache();
+  } else {
+    for (const id of Array.from(decodedOfflineMetaCache.keys())) {
+      if (!savedRecords.has(id)) decodedOfflineMetaCache.delete(id);
+    }
+    for (const id of Array.from(failedOfflineMetaDecodeIds)) {
+      if (!savedRecords.has(id)) failedOfflineMetaDecodeIds.delete(id);
+    }
+  }
   updateOfflineBadgeUI();
   renderOfflineModal();
   offlineCallbacks.onOfflineChanged();
@@ -312,7 +397,12 @@ function handleOfflineProgressTick() {
   offlineCallbacks.onOfflineChanged({ progressOnly: true });
 }
 
-setOfflineStoreHooks({ onRefreshed: handleOfflineChanged });
+setOfflineStoreHooks({
+  onRefreshed: () => {
+    clearDecodedOfflineMetaCache();
+    handleOfflineChanged();
+  },
+});
 setOfflineDownloadHooks({
   onChanged: handleOfflineChanged,
   onProgressTick: handleOfflineProgressTick,
@@ -349,7 +439,22 @@ export async function initOffline(hooks = {}) {
     if (exportBtn) {
       const rec = savedRecords.get(exportBtn.dataset.exportOfflineEp);
       if (rec) {
-        await triggerFileDownload({ id: rec.id, filename: rec.filename, title: rec.title });
+        const showId = String(rec.vaultItemId || rec.showId || "");
+        const vaultMeta = rec.isE2ee ? state.vaultItemsById.get(showId)?.metadata : null;
+        const epMeta = Array.isArray(vaultMeta?.episodes)
+          ? vaultMeta.episodes.find((e) => e.id === rec.id)
+          : null;
+        const cachedMeta = rec.isE2ee && isVaultUnlocked() ? decodedOfflineMetaCache.get(rec.id) : null;
+        const filename = epMeta?.filename || cachedMeta?.filename || rec.filename || undefined;
+        const title = epMeta?.title || cachedMeta?.title || rec.title || undefined;
+        await triggerFileDownload({
+          id: rec.id,
+          show_id: rec.vaultItemId || rec.showId,
+          blob_id: rec.blobId,
+          mime_type: rec.mimeType,
+          filename,
+          title,
+        });
       }
       return;
     }

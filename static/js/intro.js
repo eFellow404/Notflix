@@ -1,9 +1,7 @@
 // Intro/outro UI overlay, manual editor facade, and scan orchestration wiring.
 
 import {
-  api,
   byId,
-  encodePath,
   formatTime,
   hasValidIntro,
   hasValidOutro,
@@ -18,17 +16,12 @@ import {
   state,
   updateEpisodeInState,
 } from "./state.js";
+import { getMediaProvider } from "./provider.js";
 import {
   configureIntroScan,
   runIntroDetection,
   syncIntroScanStatus,
 } from "./intro-scan.js";
-import {
-  getVaultItemEntry,
-  getVaultUserState,
-  saveVaultItemMetadata,
-  saveVaultUserState,
-} from "./vault-api.js";
 
 export { syncIntroScanStatus };
 
@@ -202,50 +195,6 @@ configureIntroScan({
   onIntroUpdated: () => callbacks.onIntroUpdated(),
 });
 
-async function persistVaultIntroChange(ep, spanOrNull) {
-  const itemId = state.activeShow?.id || ep.show_id;
-  if (!itemId) throw new Error("Missing vault item ID.");
-  const curState = getVaultUserState(itemId);
-  const nextEpState = { ...(curState.episodes?.[ep.id] || {}) };
-  let metaPatch;
-  let uiPatch;
-
-  if (spanOrNull) {
-    const { startSec, endSec } = spanOrNull;
-    nextEpState.intro_start_sec = startSec;
-    nextEpState.intro_end_sec = endSec;
-    nextEpState.intro_source = "manual";
-    delete nextEpState.intro_cleared;
-    metaPatch = { intro_start_sec: startSec, intro_end_sec: endSec, intro_source: "manual" };
-    uiPatch = { id: ep.id, ...metaPatch };
-  } else {
-    delete nextEpState.intro_start_sec;
-    delete nextEpState.intro_end_sec;
-    nextEpState.intro_cleared = true;
-    nextEpState.intro_source = "manual";
-    metaPatch = { intro_start_sec: null, intro_end_sec: null, intro_source: "none" };
-    uiPatch = { id: ep.id, ...metaPatch };
-  }
-
-  await saveVaultUserState(itemId, {
-    ...curState,
-    version: 1,
-    episodes: { ...(curState.episodes || {}), [ep.id]: nextEpState },
-  });
-
-  if (state.activeShow?.can_manage !== false) {
-    const entry = getVaultItemEntry(itemId);
-    if (entry && Array.isArray(entry.metadata?.episodes)) {
-      const nextEps = entry.metadata.episodes.map((e) =>
-        e.id === ep.id ? { ...e, ...metaPatch } : e
-      );
-      await saveVaultItemMetadata(itemId, { ...entry.metadata, episodes: nextEps });
-    }
-  }
-
-  updateEpisodeInState(uiPatch);
-}
-
 async function saveManualIntro() {
   const ep = state.currentEpisode;
   if (!ep) return false;
@@ -260,15 +209,13 @@ async function saveManualIntro() {
   }
 
   try {
-    if (state.e2eeEnabled) {
-      await persistVaultIntroChange(ep, { startSec, endSec });
-    } else {
-      const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
-        method: "PATCH",
-        body: JSON.stringify({ intro_start_sec: startSec, intro_end_sec: endSec }),
-      });
-      updateEpisodeInState(res.episode);
-    }
+    const updated = await getMediaProvider().saveManualIntro(
+      state.activeShow?.id || ep.show_id,
+      ep,
+      { startSec, endSec },
+      { canManage: state.activeShow?.can_manage !== false }
+    );
+    if (updated) updateEpisodeInState(updated);
     refreshIntroUI();
     callbacks.onIntroUpdated();
     showToast(`Saved intro: ${formatTime(startSec)} – ${formatTime(endSec)}`, "success");
@@ -352,15 +299,13 @@ export function initIntro(hooks = {}) {
     const ep = state.currentEpisode;
     if (!ep) return;
     try {
-      if (state.e2eeEnabled) {
-        await persistVaultIntroChange(ep, null);
-      } else {
-        const res = await api(`/api/episodes/${encodePath(ep.id)}/intro`, {
-          method: "PATCH",
-          body: JSON.stringify({ clear: true }),
-        });
-        updateEpisodeInState(res.episode);
-      }
+      const updated = await getMediaProvider().saveManualIntro(
+        state.activeShow?.id || ep.show_id,
+        ep,
+        null,
+        { canManage: state.activeShow?.can_manage !== false }
+      );
+      if (updated) updateEpisodeInState(updated);
       introEditorBar?.classList.add("hidden");
       refreshIntroUI();
       callbacks.onIntroUpdated();

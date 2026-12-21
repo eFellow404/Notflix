@@ -3,6 +3,7 @@
 
 import { byId, encodePath } from "./utils.js";
 import { state } from "./state.js";
+import { getMediaProvider, getProviderCapabilities } from "./provider.js";
 
 const MAX_CACHED_FRAMES = 60;
 const VIDEO_SEEK_MIN_DELTA_SEC = 0.4;
@@ -169,16 +170,13 @@ export function seekPreviewVideo(epId, hoverSec) {
     videoSeeking = false;
     queuedVideoSeekSec = null;
     lastVideoSeekedSec = null;
-    if (state.e2eeEnabled) {
-      const blobId = state.currentEpisode?.id === epId ? state.currentEpisode?.blob_id : null;
-      if (!blobId) {
-        previewVideoAttachedId = null;
-        return false;
-      }
-      video.src = `/e2ee-media/${encodeURIComponent(blobId)}`;
-    } else {
-      video.src = `/api/episodes/${encodePath(epId)}/stream`;
+    const ep = state.currentEpisode?.id === epId ? state.currentEpisode : { id: epId };
+    const previewUrl = getMediaProvider().getPreviewVideoUrl(ep);
+    if (!previewUrl) {
+      previewVideoAttachedId = null;
+      return false;
     }
+    video.src = previewUrl;
   }
 
   if (videoSeeking) {
@@ -264,7 +262,7 @@ async function fetchOnDemandPreview(epId, bucket) {
 }
 
 export function queueServerPreview(epId, hoverSec, durationSec) {
-  if (previewDisabled || state.e2eeEnabled) {
+  if (previewDisabled || !getProviderCapabilities().canUseServerPreview) {
     hooks.onHide();
     return;
   }

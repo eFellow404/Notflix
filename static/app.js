@@ -68,6 +68,11 @@ function syncHttpsBanner() {
 
 async function loadAuthenticatedApp() {
   syncHttpsBanner();
+  if (state.offlineMode) {
+    await refreshOfflineCache();
+    await loadLibrary();
+    return;
+  }
   try {
     const health = await api("/api/health");
     state.ffmpegAvailable = Boolean(health.ffmpeg_available);
@@ -232,6 +237,7 @@ async function init() {
         state.authEnabled = true;
         state.e2eeEnabled = Boolean(profile.e2eeEnabled);
         state.currentUser = profile.user || null;
+        state.cryptoBundle = profile.cryptoBundle || null;
         applyServerModeUI();
       } else {
         state.authEnabled = false;

@@ -1,40 +1,22 @@
-// Direct file downloads and streaming offline save queue (plaintext & E2EE NFV1).
+// Streaming offline save queue (plaintext & E2EE NFV1).
 
-import {
-  MEDIA_CACHE_NAME,
-  api,
-  encodePath,
-  showToast,
-  triggerBrowserDownload,
-} from "./utils.js";
+import { MEDIA_CACHE_NAME, api, encodePath, showToast } from "./utils.js";
 import { state } from "./state.js";
-import {
-  b64UrlToBytes,
-  blobIdBytesToUuid,
-  decodeNfv1Header,
-  decryptNfv1ToDownloadStream,
-  getUserStateKey,
-  getVaultItemKey,
-  isVaultUnlocked,
-} from "./crypto.js";
-import {
-  encryptUserStateObject,
-  getVaultBlobMeta,
-  getVaultItemEntry,
-} from "./vault-api.js";
+import { getUserStateKey } from "./crypto.js";
+import { encryptUserStateObject, getVaultBlobMeta, getVaultItemEntry } from "./vault-api.js";
 import {
   cacheKeyForMedia,
   deleteStoredMedia,
-  fetchCipherResponseForBlob,
   getOfflineOwnerScope,
-  getOrUnwrapKeyForOfflineRecord,
   idbDelete,
   idbPut,
-  loadOfflineMediaBlob,
   savedRecords,
   storeStreamToCacheStorage,
   storeStreamToIndexedDb,
 } from "./offline-store.js";
+import { fetchResilientCipherResponse, triggerFileDownload } from "./offline-export.js";
+
+export { triggerFileDownload };
 
 export const downloadQueue = [];
 let activeDownload = null;
@@ -56,14 +38,12 @@ export function getActiveDownload() {
 export function getDownloadStatus(episodeId) {
   if (!episodeId) return null;
   if (activeDownload && activeDownload.episode.id === episodeId) {
+    const { receivedBytes, totalBytes } = activeDownload;
     return {
       state: "downloading",
-      receivedBytes: activeDownload.receivedBytes,
-      totalBytes: activeDownload.totalBytes,
-      percent:
-        activeDownload.totalBytes > 0
-          ? Math.min(99, Math.round((activeDownload.receivedBytes / activeDownload.totalBytes) * 100))
-          : null,
+      receivedBytes,
+      totalBytes,
+      percent: totalBytes > 0 ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100)) : null,
     };
   }
   if (downloadQueue.some((item) => item.episode.id === episodeId)) {
@@ -75,104 +55,14 @@ export function getDownloadStatus(episodeId) {
   return null;
 }
 
-/* ==================== DIRECT FILE DOWNLOAD ==================== */
-
-async function downloadAndSaveE2eeFile(episode, saved) {
-  if (!isVaultUnlocked()) {
-    showToast("Unlock your vault before downloading this file.");
-    return;
-  }
-  const itemId = saved?.vaultItemId || episode.show_id || state.activeShow?.id;
-  const blobId = saved?.blobId || episode.blob_id;
-  if (!itemId || !blobId) {
-    showToast("Missing encrypted file metadata.");
-    return;
-  }
-
-  const keyEntry = saved
-    ? await getOrUnwrapKeyForOfflineRecord(saved)
-    : getVaultItemKey(itemId);
-  if (!keyEntry) {
-    showToast("Encryption key unavailable for this file.");
-    return;
-  }
-
-  const blobMeta = saved
-    ? { headerBytesB64: saved.headerBytesB64 }
-    : getVaultBlobMeta(itemId, blobId);
-  const headerB64 = blobMeta?.header_bytes || blobMeta?.headerBytesB64;
-  const header = headerB64 ? decodeNfv1Header(b64UrlToBytes(headerB64)) : null;
-  if (!header) {
-    showToast("Missing NFV1 header metadata for decryption.");
-    return;
-  }
-  const saltUuid = blobIdBytesToUuid(header.blobIdBytes);
-  const mimeType = saved?.mimeType || episode.mime_type || "video/mp4";
-  const filename = saved?.filename || episode.filename || episode.title || "video.mp4";
-
-  showToast(`Decrypting & saving ${filename}…`);
-  try {
-    const stream = await decryptNfv1ToDownloadStream(
-      () => fetchCipherResponseForBlob(blobId),
-      keyEntry,
-      saltUuid,
-      header,
-      mimeType,
-    );
-
-    if (typeof window.showSaveFilePicker === "function") {
-      try {
-        const handle = await window.showSaveFilePicker({ suggestedName: filename });
-        const writable = await handle.createWritable();
-        await stream.pipeTo(writable);
-        showToast(`Saved ${filename}`, "success");
-        return;
-      } catch (pickerErr) {
-        if (pickerErr?.name === "AbortError") {
-          await stream.cancel().catch(() => {});
-          return;
-        }
-      }
-    }
-
-    const blob = await new Response(stream, {
-      headers: { "Content-Type": mimeType },
-    }).blob();
-    const url = URL.createObjectURL(blob);
-    triggerBrowserDownload(url, filename);
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    showToast(`Downloaded ${filename}`, "success");
-  } catch (err) {
-    showToast(`Download failed: ${err.message}`);
-  }
-}
-
-export async function triggerFileDownload(episode, { remux = false } = {}) {
-  if (!episode?.id) return;
-  const saved = savedRecords.get(episode.id);
-  if (state.e2eeEnabled || saved?.isE2ee) {
-    await downloadAndSaveE2eeFile(episode, saved);
-    return;
-  }
-  if (state.offlineMode && saved) {
-    const blob = await loadOfflineMediaBlob(saved);
-    if (!blob) {
-      showToast("Saved offline copy could not be read from device storage.");
-      return;
-    }
-    const url = URL.createObjectURL(blob);
-    triggerBrowserDownload(url, saved.filename || episode.filename || "video.mp4");
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    return;
-  }
-
-  const suffix = remux ? "?remux=1" : "";
-  const url = `/api/episodes/${encodePath(episode.id)}/download${suffix}`;
-  triggerBrowserDownload(url, episode.filename || "");
-  showToast(`Downloading ${episode.filename || episode.title || "video"}…`);
-}
-
 /* ==================== STREAMING OFFLINE SAVE QUEUE ==================== */
+
+function storeMediaResponse(mediaId, response, contentType, item = null, trackProgress = false) {
+  const onTick = trackProgress ? () => downloadHooks.onProgressTick() : undefined;
+  return typeof caches !== "undefined"
+    ? storeStreamToCacheStorage(cacheKeyForMedia(mediaId), response, contentType, item, trackProgress, onTick)
+    : storeStreamToIndexedDb(mediaId, response, contentType, item, trackProgress, onTick);
+}
 
 function blobToDataUrl(blob) {
   return new Promise((resolve) => {
@@ -189,9 +79,7 @@ async function fetchShowPosterDataUrl(show) {
     if (rec.showId === show.id && rec.posterDataUrl) return rec.posterDataUrl;
   }
   try {
-    const res = await fetch(`/api/shows/${encodePath(show.id)}/poster`, {
-      credentials: "same-origin",
-    });
+    const res = await fetch(`/api/shows/${encodePath(show.id)}/poster`, { credentials: "same-origin" });
     if (!res.ok) return null;
     const blob = await res.blob();
     if (blob.size > 2 * 1024 * 1024) return null;
@@ -224,10 +112,7 @@ async function fetchEpisodeSubtitlesAndCodec(episodeId) {
         // Ignore single subtitle fetch failure
       }
     }
-    return {
-      subtitles,
-      needsRemuxHint: Boolean(data.needs_remux_hint),
-    };
+    return { subtitles, needsRemuxHint: Boolean(data.needs_remux_hint) };
   } catch {
     return { subtitles: [], needsRemuxHint: false };
   }
@@ -235,21 +120,13 @@ async function fetchEpisodeSubtitlesAndCodec(episodeId) {
 
 async function cacheAuxEncryptedBlob(blobId, signal) {
   if (!blobId) return;
-  const key = cacheKeyForMedia(blobId);
   if (typeof caches !== "undefined") {
     const cache = await caches.open(MEDIA_CACHE_NAME);
-    if (await cache.match(key)) return;
+    if (await cache.match(cacheKeyForMedia(blobId))) return;
   }
-  const resp = await fetch(`/api/vault/blobs/${encodePath(blobId)}/stream`, {
-    credentials: "same-origin",
-    signal,
-  });
+  const resp = await fetchResilientCipherResponse(blobId, 0, signal);
   if (!resp.ok) return;
-  if (typeof caches !== "undefined") {
-    await storeStreamToCacheStorage(key, resp, "application/octet-stream", null, false);
-  } else {
-    await storeStreamToIndexedDb(blobId, resp, "application/octet-stream", null, false);
-  }
+  await storeMediaResponse(blobId, resp, "application/octet-stream", null, false);
 }
 
 async function cacheEpisodeAuxBlobs(ep, entry, signal) {
@@ -282,37 +159,18 @@ async function processE2eeDownloadItem(item) {
     throw new Error("Missing encrypted vault metadata for this episode.");
   }
 
-  const response = await fetch(`/api/vault/blobs/${encodePath(ep.blob_id)}/stream`, {
-    credentials: "same-origin",
-    signal: controller.signal,
-  });
+  const expectedCipherBytes = Number(blobMeta.cipher_size || 0);
+  const response = await fetchResilientCipherResponse(ep.blob_id, expectedCipherBytes, controller.signal);
   if (!response.ok) {
     throw new Error(`Encrypted download failed (${response.status})`);
   }
 
   const lenHdr = Number(response.headers.get("Content-Length") || 0);
-  item.totalBytes = lenHdr > 0 ? lenHdr : blobMeta.cipher_size || ep.file_size || 0;
+  item.totalBytes =
+    expectedCipherBytes > 0 ? expectedCipherBytes : lenHdr > 0 ? lenHdr : ep.file_size || 0;
   downloadHooks.onProgressTick();
 
-  const stored =
-    typeof caches !== "undefined"
-      ? await storeStreamToCacheStorage(
-          cacheKeyForMedia(ep.blob_id),
-          response,
-          "application/octet-stream",
-          item,
-          true,
-          () => downloadHooks.onProgressTick(),
-        )
-      : await storeStreamToIndexedDb(
-          ep.blob_id,
-          response,
-          "application/octet-stream",
-          item,
-          true,
-          () => downloadHooks.onProgressTick(),
-        );
-
+  const stored = await storeMediaResponse(ep.blob_id, response, "application/octet-stream", item, true);
   const { auxBlobIds, posterBlobId } = await cacheEpisodeAuxBlobs(ep, entry, controller.signal);
 
   let encryptedStateB64 = entry.item?.encrypted_state || null;
@@ -355,7 +213,6 @@ async function processDownloadItem(item) {
   if (typeof navigator !== "undefined" && navigator.storage?.persist) {
     navigator.storage.persist().catch(() => {});
   }
-
   if (state.e2eeEnabled) {
     await processE2eeDownloadItem(item);
     return;
@@ -365,7 +222,6 @@ async function processDownloadItem(item) {
     fetchEpisodeSubtitlesAndCodec(ep.id),
     fetchShowPosterDataUrl(show),
   ]);
-
   if (controller.signal.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
@@ -373,11 +229,7 @@ async function processDownloadItem(item) {
   const useRemux =
     item.remux === true || (item.remux === null && needsRemuxHint && state.ffmpegAvailable);
   const url = `/api/episodes/${encodePath(ep.id)}/download${useRemux ? "?remux=1" : ""}`;
-  const response = await fetch(url, {
-    credentials: "same-origin",
-    signal: controller.signal,
-  });
-
+  const response = await fetch(url, { credentials: "same-origin", signal: controller.signal });
   if (!response.ok) {
     throw new Error(`Download failed (${response.status})`);
   }
@@ -387,25 +239,8 @@ async function processDownloadItem(item) {
   const contentType = response.headers.get("Content-Type") || "video/mp4";
   downloadHooks.onProgressTick();
 
-  const stored =
-    typeof caches !== "undefined"
-      ? await storeStreamToCacheStorage(
-          cacheKeyForMedia(ep.id),
-          response,
-          contentType,
-          item,
-          true,
-          () => downloadHooks.onProgressTick(),
-        )
-      : await storeStreamToIndexedDb(
-          ep.id,
-          response,
-          contentType,
-          item,
-          true,
-          () => downloadHooks.onProgressTick(),
-        );
-
+  const stored = await storeMediaResponse(ep.id, response, contentType, item, true);
+  const nowIso = new Date().toISOString();
   const record = {
     id: ep.id,
     ownerScope,
@@ -428,8 +263,8 @@ async function processDownloadItem(item) {
     positionSec: ep.position_sec || 0,
     watched: Boolean(ep.watched),
     progressPercent: ep.progress_percent || 0,
-    savedAt: new Date().toISOString(),
-    updatedAt: ep.position_sec > 0 ? new Date().toISOString() : null,
+    savedAt: nowIso,
+    updatedAt: ep.position_sec > 0 ? nowIso : null,
     storageKind: stored.storageKind,
     subtitles,
     posterDataUrl,
@@ -464,6 +299,25 @@ async function pumpDownloadQueue() {
   }
 }
 
+function enqueueEpisodeItem(ep, show, remux) {
+  downloadQueue.push({
+    episode: { ...ep },
+    show: show ? { ...show } : null,
+    ownerScope: getOfflineOwnerScope(),
+    remux,
+    receivedBytes: 0,
+    totalBytes: ep.file_size || 0,
+    controller: new AbortController(),
+  });
+}
+
+function isEpisodeQueued(episodeId) {
+  return (
+    activeDownload?.episode.id === episodeId ||
+    downloadQueue.some((q) => q.episode.id === episodeId)
+  );
+}
+
 export function saveEpisodeOffline(episode, show = state.activeShow, { remux = null } = {}) {
   if (!episode?.id) return false;
   if (state.offlineMode) {
@@ -474,23 +328,12 @@ export function saveEpisodeOffline(episode, show = state.activeShow, { remux = n
     showToast("Already saved for offline viewing.");
     return false;
   }
-  if (
-    (activeDownload && activeDownload.episode.id === episode.id) ||
-    downloadQueue.some((q) => q.episode.id === episode.id)
-  ) {
+  if (isEpisodeQueued(episode.id)) {
     showToast("Already queued for offline download.");
     return false;
   }
 
-  downloadQueue.push({
-    episode: { ...episode },
-    show: show ? { ...show } : null,
-    ownerScope: getOfflineOwnerScope(),
-    remux,
-    receivedBytes: 0,
-    totalBytes: episode.file_size || 0,
-    controller: new AbortController(),
-  });
+  enqueueEpisodeItem(episode, show, remux);
   downloadHooks.onChanged();
   void pumpDownloadQueue();
   return true;
@@ -500,20 +343,8 @@ export function saveSeasonOffline(episodes, show = state.activeShow) {
   if (!Array.isArray(episodes) || episodes.length === 0) return 0;
   let added = 0;
   for (const ep of episodes) {
-    if (
-      !savedRecords.has(ep.id) &&
-      activeDownload?.episode.id !== ep.id &&
-      !downloadQueue.some((q) => q.episode.id === ep.id)
-    ) {
-      downloadQueue.push({
-        episode: { ...ep },
-        show: show ? { ...show } : null,
-        ownerScope: getOfflineOwnerScope(),
-        remux: null,
-        receivedBytes: 0,
-        totalBytes: ep.file_size || 0,
-        controller: new AbortController(),
-      });
+    if (!savedRecords.has(ep.id) && !isEpisodeQueued(ep.id)) {
+      enqueueEpisodeItem(ep, show, null);
       added += 1;
     }
   }
@@ -543,9 +374,7 @@ export function cancelOfflineDownload(episodeId) {
 
 export function cancelAllDownloads() {
   downloadQueue.length = 0;
-  if (activeDownload) {
-    activeDownload.controller.abort();
-  }
+  if (activeDownload) activeDownload.controller.abort();
   downloadHooks.onChanged();
 }
 

@@ -3,7 +3,6 @@ import {
   byId,
   clearInputs,
   el,
-  encodePath,
   folderBasename,
   pluralize,
   runBusyWithError,
@@ -13,7 +12,7 @@ import {
   withButtonBusy,
 } from "./utils.js";
 import { state } from "./state.js";
-import { deleteVaultItem, updateVaultItemMeta } from "./vault-api.js";
+import { getMediaProvider } from "./provider.js";
 
 const registeredModals = [];
 
@@ -219,20 +218,10 @@ async function confirmRenameShow() {
   }
 
   await runBusyWithError(byId("confirmRenameShowBtn"), null, "renameModalError", async () => {
-    if (state.e2eeEnabled) {
-      await updateVaultItemMeta(showId, {
-        name: newName,
-        visibility: pendingRenameVisibility,
-      });
-    } else {
-      const payload = state.authEnabled
-        ? { name: newName, visibility: pendingRenameVisibility }
-        : { name: newName };
-      await api(`/api/shows/${encodePath(showId)}`, {
-        method: "PATCH",
-        body: JSON.stringify(payload),
-      });
-    }
+    await getMediaProvider().updateShow(showId, {
+      name: newName,
+      visibility: pendingRenameVisibility,
+    });
     renameModalHandle?.close();
     showToast(
       state.authEnabled ? `Updated "${newName}"` : `Renamed show to "${newName}"`,
@@ -267,11 +256,7 @@ async function confirmDeleteShow() {
   if (!showId) return;
   await withButtonBusy(byId("confirmDeleteShowBtn"), null, async () => {
     try {
-      if (state.e2eeEnabled) {
-        await deleteVaultItem(showId);
-      } else {
-        await api(`/api/shows/${encodePath(showId)}`, { method: "DELETE" });
-      }
+      await getMediaProvider().deleteShow(showId);
       deleteModalHandle?.close();
       showToast("Removed show from library");
       await modalCallbacks.onLibraryChanged();

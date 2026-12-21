@@ -4,13 +4,12 @@ import {
   byId,
   createProgressTrack,
   el,
-  encodePath,
   showMonogram,
   showPosterStyle,
 } from "./utils.js";
 import { state } from "./state.js";
+import { getMediaProvider, getProviderCapabilities } from "./provider.js";
 import { getOfflineShowIds } from "./offline.js";
-import { ensureVaultPosterUrl } from "./vault-api.js";
 
 function getFilteredSortedShows() {
   const q = state.libraryQuery.trim().toLowerCase();
@@ -27,33 +26,17 @@ function getFilteredSortedShows() {
 }
 
 function createPosterArt(show, containerClass, attrs = {}, ...extraChildren) {
+  const poster = getMediaProvider().getPosterSource(show);
   let posterImg = null;
-  let needsVaultPoster = false;
-  if (show.offline_poster_url) {
-    posterImg = el("img", {
+  if (poster.url) {
+    const imgAttrs = {
       className: "show-poster-img",
-      src: show.offline_poster_url,
+      src: poster.url,
       alt: "",
-    });
-  } else if (show.has_poster && !state.offlineMode) {
-    if (state.e2eeEnabled) {
-      const cachedUrl = state.vaultPosterUrls.get(show.id);
-      if (cachedUrl) {
-        posterImg = el("img", {
-          className: "show-poster-img",
-          src: cachedUrl,
-          alt: "",
-        });
-      } else {
-        needsVaultPoster = true;
-      }
-    } else {
-      posterImg = el("img", {
-        className: "show-poster-img",
-        src: `/api/shows/${encodePath(show.id)}/poster`,
-        alt: "",
-        loading: "lazy",
-      });
+    };
+    if (poster.lazy) imgAttrs.loading = "lazy";
+    posterImg = el("img", imgAttrs);
+    if (poster.lazy) {
       posterImg.addEventListener("error", () => posterImg.remove(), { once: true });
     }
   }
@@ -68,8 +51,8 @@ function createPosterArt(show, containerClass, attrs = {}, ...extraChildren) {
     posterImg,
     ...extraChildren
   );
-  if (needsVaultPoster) {
-    void ensureVaultPosterUrl(show.id).then((url) => {
+  if (typeof poster.loadAsync === "function") {
+    void poster.loadAsync().then((url) => {
       if (!url || !container.isConnected) return;
       show.offline_poster_url = url;
       const img = el("img", { className: "show-poster-img", src: url, alt: "" });
@@ -153,7 +136,7 @@ function buildCardBadges(show, offlineShowIds) {
   return [privateBadge, missingBadge, offlineBadge];
 }
 
-function buildCardHoverActions(show, canManage) {
+function buildCardHoverActions(show, canManage, caps = getProviderCapabilities()) {
   if (!canManage) return { moreBtn: null, hoverActions: null };
 
   const moreBtn = el(
@@ -182,7 +165,7 @@ function buildCardHoverActions(show, canManage) {
       },
       "✎"
     ),
-    !state.e2eeEnabled
+    caps.canRescanFolder
       ? el(
           "button",
           {
@@ -214,10 +197,11 @@ function buildCardHoverActions(show, canManage) {
 }
 
 function buildShowCard(show, offlineShowIds) {
-  const canManage = show.can_manage !== false && !state.offlineMode;
+  const caps = getProviderCapabilities();
+  const canManage = show.can_manage !== false && caps.canManageShows;
   const isPlayable = show.episode_count > 0;
   const badges = buildCardBadges(show, offlineShowIds);
-  const { moreBtn, hoverActions } = buildCardHoverActions(show, canManage);
+  const { moreBtn, hoverActions } = buildCardHoverActions(show, canManage, caps);
   const playOverlay = isPlayable
     ? el("span", { className: "poster-play-overlay", "aria-hidden": "true" }, "▶")
     : null;

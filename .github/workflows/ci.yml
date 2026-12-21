@@ -23,6 +23,17 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  frontend-tests:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run frontend tests
+        run: node --test tests/frontend/*.test.mjs
+
   test-and-build:
     name: Test & Build (${{ matrix.os }})
     strategy:

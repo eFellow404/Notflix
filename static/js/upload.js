@@ -1,46 +1,36 @@
-import {
-  api,
-  byId,
-  clearInputs,
-  el,
-  encodePath,
-  formatBytes,
-  pluralize,
-  setError,
-  setHidden,
-  setTogglePair,
-  showToast,
-} from "./utils.js";
+// Browser upload session orchestration (plaintext chunked uploads & E2EE vault uploads).
+
+import { api, byId, encodePath, pluralize, setError, showToast } from "./utils.js";
 import { state } from "./state.js";
 import { registerModal } from "./library-modals.js";
 import { applyServerModeUI, checkAuthStatus, isAdmin } from "./auth.js";
 import { getVaultItemKey } from "./crypto.js";
-import { extractDroppedEntries, normalizeSelectedFiles } from "./upload-files.js";
+import { normalizeSelectedFiles } from "./upload-files.js";
 import {
   DEFAULT_CHUNK_SIZE,
   cleanupVaultUploads,
   createSpeedTracker,
   ensureNotAborted,
-  formatEta,
   uploadBlobChunks,
 } from "./upload-transport.js";
 import { executeE2eeUploadPipeline } from "./upload-e2ee.js";
-
-const UPLOAD_FORM_CONTROL_IDS = [
-  "uploadTypeTvBtn",
-  "uploadTypeMovieBtn",
-  "uploadDestNewBtn",
-  "uploadDestExistingBtn",
-  "uploadTitleInput",
-  "uploadExistingShowSelect",
-  "uploadVisSharedBtn",
-  "uploadVisPrivateBtn",
-  "uploadTabServerFolder",
-  "e2eeDetectIntrosToggle",
-  "e2eeStoryboardsToggle",
-  "e2eeFetchPosterToggle",
-  "e2eeRemuxToggle",
-];
+import {
+  applySuggestedUploadTitle,
+  bindDropzone,
+  bindFilePicker,
+  configureE2eeUploadOptionsUI,
+  focusUploadTitleInput,
+  getManageableTvShows,
+  populateExistingShowsDropdown,
+  readE2eeUploadOptions,
+  readUploadTargetInputs,
+  renderSelectedFilesUI,
+  resetUploadFormDOM,
+  setUploadBytesLabel,
+  setUploadingUIState,
+  syncUploadFormUI,
+  updateUploadProgressUI,
+} from "./upload-ui.js";
 
 let uploadCallbacks = {
   onLibraryChanged: async () => {},
@@ -59,130 +49,41 @@ let activeAbortController = null;
 let activeUploadId = null;
 let uploadCancelled = false;
 
-function getManageableTvShows() {
-  return state.shows.filter((s) => s.can_manage !== false && s.media_type !== "movie");
+function syncForm() {
+  tvDestMode = syncUploadFormUI({
+    mediaType,
+    tvDestMode,
+    visibility,
+    isUploading,
+    selectedCount: selectedItems.length,
+  });
 }
 
-function populateExistingShowsDropdown(preselectId = null) {
-  const select = byId("uploadExistingShowSelect");
-  if (!select) return;
-  const frag = document.createDocumentFragment();
-  for (const s of getManageableTvShows()) {
-    frag.appendChild(
-      el(
-        "option",
-        { value: s.id, selected: Boolean(preselectId && s.id === preselectId) },
-        s.name,
-      ),
-    );
-  }
-  select.replaceChildren(frag);
+function renderFiles() {
+  renderSelectedFilesUI({ selectedItems, skippedUnsupportedCount, isUploading });
 }
 
-function syncUploadFormUI() {
-  const isTv = mediaType === "tv";
-  const hasManageableTv = getManageableTvShows().length > 0;
-  if ((!isTv || !hasManageableTv) && tvDestMode === "existing") {
-    tvDestMode = "new";
-  }
-  const isExisting = isTv && tvDestMode === "existing";
-
-  setTogglePair("uploadTypeTvBtn", "uploadTypeMovieBtn", isTv);
-  setTogglePair("uploadDestNewBtn", "uploadDestExistingBtn", !isExisting);
-  setTogglePair("uploadVisSharedBtn", "uploadVisPrivateBtn", visibility === "shared");
-
-  byId("uploadTvDestRow")?.classList.toggle("hidden", !isTv);
-  const existingBtn = byId("uploadDestExistingBtn");
-  if (existingBtn) {
-    existingBtn.disabled = !hasManageableTv;
-    existingBtn.title = hasManageableTv
-      ? "Add episodes to an existing TV show"
-      : "No manageable TV shows available yet";
-  }
-
-  setHidden(["uploadTitleField", "uploadVisibilityField"], isExisting);
-  byId("uploadExistingShowField")?.classList.toggle("hidden", !isExisting);
-
-  const titleLabel = byId("uploadTitleLabel");
-  if (titleLabel) titleLabel.textContent = isTv ? "Show Title" : "Movie Title";
-  const titleInput = byId("uploadTitleInput");
-  if (titleInput) {
-    titleInput.placeholder = isTv
-      ? "Auto-filled from folder or enter show name"
-      : "Auto-filled from filename or enter movie title";
-  }
-
-  const startBtn = byId("startUploadBtn");
-  if (startBtn) startBtn.disabled = isUploading || selectedItems.length === 0;
+function setUploadingState(active) {
+  isUploading = active;
+  setUploadingUIState(active);
+  renderFiles();
+  if (!active) syncForm();
 }
 
-function renderSelectedFilesUI() {
-  const listEl = byId("uploadFileList");
-  const quotaWarn = byId("uploadQuotaWarning");
+function beginUploadSession() {
+  uploadCancelled = false;
+  activeAbortController = new AbortController();
+  setUploadingState(true);
+  return activeAbortController.signal;
+}
 
-  if (!selectedItems.length) {
-    setHidden(["uploadSelectionBox", "uploadQuotaWarning"], true);
-    listEl?.replaceChildren();
-    return;
-  }
-
-  byId("uploadSelectionBox")?.classList.remove("hidden");
-  let totalBytes = 0;
-  const counts = { video: 0, subtitle: 0, poster: 0 };
-  for (const it of selectedItems) {
-    totalBytes += it.file.size;
-    counts[it.kind] += 1;
-  }
-
-  const parts = [];
-  if (counts.video > 0) parts.push(pluralize(counts.video, "video"));
-  if (counts.subtitle > 0) parts.push(pluralize(counts.subtitle, "subtitle"));
-  if (counts.poster > 0) parts.push(pluralize(counts.poster, "image"));
-  let summary = `${parts.join(", ")} · ${formatBytes(totalBytes)}`;
-  if (skippedUnsupportedCount > 0) {
-    summary += ` (${skippedUnsupportedCount} unsupported skipped)`;
-  }
-  byId("uploadSelectionSummary").textContent = summary;
-
-  const user = state.currentUser;
-  const quota = Number(user?.quota_bytes || 0);
-  const used = Number(user?.storage_used_bytes || 0);
-  if (quota > 0 && used + totalBytes > quota) {
-    const remaining = Math.max(0, quota - used);
-    quotaWarn.textContent = `Selection (${formatBytes(totalBytes)}) exceeds your remaining storage quota (${formatBytes(remaining)} free).`;
-    quotaWarn.classList.remove("hidden");
-  } else {
-    quotaWarn.classList.add("hidden");
-  }
-
-  const iconFor = { video: "🎬", subtitle: "💬", poster: "🖼" };
-  const frag = document.createDocumentFragment();
-  for (let i = 0; i < selectedItems.length; i++) {
-    const item = selectedItems[i];
-    frag.appendChild(
-      el(
-        "div",
-        { className: "upload-file-row" },
-        el("span", { className: "upload-file-icon", "aria-hidden": "true" }, iconFor[item.kind]),
-        el("span", { className: "upload-file-name", title: item.relativePath }, item.relativePath),
-        el("span", { className: "upload-file-size muted" }, formatBytes(item.file.size)),
-        !isUploading
-          ? el(
-              "button",
-              {
-                className: "icon-btn upload-file-remove",
-                type: "button",
-                dataset: { removeUploadIdx: String(i) },
-                title: "Remove file",
-                "aria-label": `Remove ${item.relativePath}`,
-              },
-              "✕",
-            )
-          : null,
-      ),
-    );
-  }
-  listEl.replaceChildren(frag);
+function resetUploadState() {
+  selectedItems = [];
+  skippedUnsupportedCount = 0;
+  mediaType = "tv";
+  tvDestMode = "new";
+  visibility = "shared";
+  resetUploadFormDOM();
 }
 
 function addFilesFromRawEntries(rawEntries, { replace = false } = {}) {
@@ -204,72 +105,9 @@ function addFilesFromRawEntries(rawEntries, { replace = false } = {}) {
       "No supported video, subtitle, or image files were found in your selection.",
     );
   }
-
-  const titleInput = byId("uploadTitleInput");
-  if (titleInput && !titleInput.value.trim() && suggestedTitle && tvDestMode !== "existing") {
-    titleInput.value = suggestedTitle;
-  }
-
-  renderSelectedFilesUI();
-  syncUploadFormUI();
-}
-
-function setUploadingUIState(active) {
-  isUploading = active;
-  byId("uploadFormControls")?.classList.toggle("is-uploading", active);
-  setHidden(["uploadProgressBox", "cancelUploadActiveBtn"], !active);
-  setHidden(
-    ["cancelUploadModalBtn", "startUploadBtn", "uploadDropzone", "uploadClearFilesBtn"],
-    active,
-  );
-
-  for (const id of UPLOAD_FORM_CONTROL_IDS) {
-    const node = byId(id);
-    if (node) node.disabled = active;
-  }
-
-  renderSelectedFilesUI();
-  if (!active) syncUploadFormUI();
-}
-
-function updateUploadProgressUI({
-  label,
-  detail = null,
-  pct = null,
-  uploadedBytes = null,
-  totalBytes = null,
-  speedBps = 0,
-  idleStatus = "Starting…",
-}) {
-  const fileLabel = byId("uploadCurrentFileLabel");
-  if (fileLabel && label !== undefined) fileLabel.textContent = label;
-
-  let resolvedPct = pct;
-  if (resolvedPct === null && totalBytes !== null) {
-    resolvedPct =
-      totalBytes > 0 ? Math.max(0, Math.min(100, (uploadedBytes / totalBytes) * 100)) : 100;
-  }
-  if (resolvedPct !== null && Number.isFinite(resolvedPct)) {
-    const clamped = Math.max(0, Math.min(100, resolvedPct));
-    byId("uploadPercentLabel").textContent = `${Math.round(clamped)}%`;
-    byId("uploadProgressFill").style.width = `${clamped.toFixed(1)}%`;
-  }
-
-  if (uploadedBytes !== null && totalBytes !== null) {
-    byId("uploadBytesLabel").textContent = `${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)}`;
-  }
-
-  const etaLabel = byId("uploadSpeedEtaLabel");
-  if (!etaLabel) return;
-  if (detail !== null) {
-    etaLabel.textContent = detail;
-  } else if (speedBps > 0 && totalBytes !== null && uploadedBytes !== null) {
-    const mbps = speedBps / (1024 * 1024);
-    const eta = Math.max(0, totalBytes - uploadedBytes) / speedBps;
-    etaLabel.textContent = `${mbps.toFixed(1)} MB/s · ${formatEta(eta)}`;
-  } else {
-    etaLabel.textContent = idleStatus;
-  }
+  applySuggestedUploadTitle(suggestedTitle, tvDestMode);
+  renderFiles();
+  syncForm();
 }
 
 function buildTargetPayload({ batchId, targetShowId, title }) {
@@ -353,7 +191,7 @@ async function cancelActiveUpload() {
 }
 
 async function finishUploadSuccess(toastMessage) {
-  setUploadingUIState(false);
+  setUploadingState(false);
   resetUploadState();
   uploadModalHandle?.close({ force: true });
   showToast(toastMessage, "success");
@@ -363,64 +201,50 @@ async function finishUploadSuccess(toastMessage) {
     .catch(() => {});
 }
 
+async function handleUploadError(err, fallbackMsg, uploadedIds = null) {
+  const wasAborted = uploadCancelled || err.name === "AbortError";
+  if (uploadedIds && uploadedIds.length > 0) {
+    await cleanupVaultUploads(uploadedIds);
+  }
+  setUploadingState(false);
+  activeAbortController = null;
+  activeUploadId = null;
+
+  if (wasAborted) {
+    showToast("Upload cancelled");
+  } else if (err.status !== 401) {
+    setError("uploadModalError", err.message || fallbackMsg);
+  }
+}
+
 async function runE2eeUpload({ isTv, isExisting, title, initialTargetShowId }) {
   const videoItems = selectedItems.filter((it) => it.kind === "video");
   const subtitleItems = selectedItems.filter((it) => it.kind === "subtitle");
   const posterItems = selectedItems.filter((it) => it.kind === "poster");
-
   if (videoItems.length === 0) {
     setError("uploadModalError", "Please select at least one video file.");
     return;
   }
 
   const existingVaultItem = isExisting ? state.vaultItemsById?.get(initialTargetShowId) || null : null;
-  const existingShowSummary = isExisting
-    ? state.shows.find((s) => s.id === initialTargetShowId) || null
-    : null;
+  const existingShowSummary = isExisting ? state.shows.find((s) => s.id === initialTargetShowId) || null : null;
   const existingKey = isExisting ? getVaultItemKey(initialTargetShowId) : null;
   if (isExisting && !existingKey) {
-    setError(
-      "uploadModalError",
-      "Vault key for this show is unavailable. Please unlock your vault again.",
-    );
+    setError("uploadModalError", "Vault key for this show is unavailable. Please unlock your vault again.");
     return;
   }
 
-  const options = {
-    detectIntrosEnabled: Boolean(byId("e2eeDetectIntrosToggle")?.checked),
-    storyboardsEnabled: Boolean(byId("e2eeStoryboardsToggle")?.checked),
-    fetchPosterEnabled: Boolean(byId("e2eeFetchPosterToggle")?.checked),
-    remuxEnabled: Boolean(byId("e2eeRemuxToggle")?.checked),
-  };
-
-  uploadCancelled = false;
-  activeAbortController = new AbortController();
-  const { signal } = activeAbortController;
+  const options = readE2eeUploadOptions();
+  const signal = beginUploadSession();
   const uploadedIds = [];
-  setUploadingUIState(true);
-  byId("uploadBytesLabel").textContent = "Preparing…";
+  setUploadBytesLabel("Preparing…");
 
   try {
     const { uploadedCount, effectiveTitle } = await executeE2eeUploadPipeline({
-      videoItems,
-      subtitleItems,
-      posterItems,
-      isTv,
-      isExisting,
-      title,
-      mediaType,
-      visibility,
-      initialTargetShowId,
-      existingVaultItem,
-      existingShowSummary,
-      existingKey,
-      options,
-      signal,
-      isCancelled: () => uploadCancelled,
-      uploadedIds,
-      onUploadId: (id) => {
-        activeUploadId = id;
-      },
+      videoItems, subtitleItems, posterItems, isTv, isExisting, title, mediaType, visibility,
+      initialTargetShowId, existingVaultItem, existingShowSummary, existingKey, options,
+      signal, isCancelled: () => uploadCancelled, uploadedIds,
+      onUploadId: (id) => { activeUploadId = id; },
       onProgress: (p) => updateUploadProgressUI(p),
       onStage: (label, detail, pct) => updateUploadProgressUI({ label, detail, pct }),
     });
@@ -431,19 +255,7 @@ async function runE2eeUpload({ isTv, isExisting, title, initialTargetShowId }) {
         : `Encrypted & uploaded "${effectiveTitle}" (${pluralize(uploadedCount, "video")})`,
     );
   } catch (err) {
-    const wasAborted = uploadCancelled || err.name === "AbortError";
-    if (uploadedIds.length > 0) {
-      await cleanupVaultUploads(uploadedIds);
-    }
-    setUploadingUIState(false);
-    activeAbortController = null;
-    activeUploadId = null;
-
-    if (wasAborted) {
-      showToast("Upload cancelled");
-    } else if (err.status !== 401) {
-      setError("uploadModalError", err.message || "Encrypted upload failed.");
-    }
+    await handleUploadError(err, "Encrypted upload failed.", uploadedIds);
   }
 }
 
@@ -452,11 +264,7 @@ async function runPlaintextUpload({ isExisting, title, initialTargetShowId }) {
   const isMultiFile = selectedItems.length > 1;
   let completedBytes = 0;
 
-  uploadCancelled = false;
-  activeAbortController = new AbortController();
-  const { signal } = activeAbortController;
-  setUploadingUIState(true);
-
+  const signal = beginUploadSession();
   const computeSpeed = createSpeedTracker();
   const reportProgress = (fileIndex, fileName, uploadedBytes) => {
     const label =
@@ -510,16 +318,7 @@ async function runPlaintextUpload({ isExisting, title, initialTargetShowId }) {
         : `Uploaded "${label}" (${pluralize(uploadedCount, "file")})`,
     );
   } catch (err) {
-    const wasAborted = uploadCancelled || err.name === "AbortError";
-    setUploadingUIState(false);
-    activeAbortController = null;
-    activeUploadId = null;
-
-    if (wasAborted) {
-      showToast("Upload cancelled");
-    } else if (err.status !== 401) {
-      setError("uploadModalError", err.message || "Upload failed.");
-    }
+    await handleUploadError(err, "Upload failed.");
   }
 }
 
@@ -529,15 +328,11 @@ async function startUpload() {
 
   const isTv = mediaType === "tv";
   const isExisting = isTv && tvDestMode === "existing";
-  const title = byId("uploadTitleInput").value.trim();
-  const initialTargetShowId = isExisting ? byId("uploadExistingShowSelect").value : null;
+  const { title, initialTargetShowId } = readUploadTargetInputs(isExisting);
 
   if (!isExisting && !title) {
-    setError(
-      "uploadModalError",
-      isTv ? "Please enter a show title." : "Please enter a movie title.",
-    );
-    byId("uploadTitleInput")?.focus();
+    setError("uploadModalError", isTv ? "Please enter a show title." : "Please enter a movie title.");
+    focusUploadTitleInput();
     return;
   }
   if (isExisting && !initialTargetShowId) {
@@ -552,23 +347,11 @@ async function startUpload() {
   await runPlaintextUpload({ isExisting, title, initialTargetShowId });
 }
 
-function resetUploadState() {
-  selectedItems = [];
-  skippedUnsupportedCount = 0;
-  mediaType = "tv";
-  tvDestMode = "new";
-  visibility = "shared";
-  setError("uploadModalError", "");
-  clearInputs(["uploadTitleInput", "uploadFilesInput", "uploadFolderInput"]);
-  byId("uploadProgressFill").style.width = "0%";
-}
-
 export function openUploadModal({ targetShowId = null } = {}) {
   if (isUploading) {
     uploadModalHandle?.open();
     return;
   }
-
   resetUploadState();
   populateExistingShowsDropdown(targetShowId);
 
@@ -577,74 +360,19 @@ export function openUploadModal({ targetShowId = null } = {}) {
     tvDestMode = "existing";
   }
 
-  const e2eeOn = Boolean(state.e2eeEnabled);
-  byId("uploadSourceTabs")?.classList.toggle("hidden", e2eeOn || !isAdmin());
-  byId("uploadTabServerFolder")?.classList.toggle("hidden", e2eeOn || !isAdmin());
-  byId("e2eeUploadOptions")?.classList.toggle("hidden", !e2eeOn);
-  if (e2eeOn) {
-    const isCoarse = Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
-    const introToggle = byId("e2eeDetectIntrosToggle");
-    if (introToggle) introToggle.checked = !isCoarse;
-    const sbToggle = byId("e2eeStoryboardsToggle");
-    if (sbToggle) sbToggle.checked = true;
-    const posterToggle = byId("e2eeFetchPosterToggle");
-    if (posterToggle) posterToggle.checked = true;
-    const remuxToggle = byId("e2eeRemuxToggle");
-    if (remuxToggle) remuxToggle.checked = true;
-  }
-  syncUploadFormUI();
-  renderSelectedFilesUI();
+  configureE2eeUploadOptionsUI({ e2eeEnabled: Boolean(state.e2eeEnabled), admin: isAdmin() });
+  syncForm();
+  renderFiles();
   uploadModalHandle?.open();
-}
-
-function bindFilePicker(btnId, inputId, opts) {
-  const input = byId(inputId);
-  byId(btnId)?.addEventListener("click", () => {
-    if (isUploading || !input) return;
-    input.value = "";
-    input.click();
-  });
-  input?.addEventListener("change", () => {
-    const files = Array.from(input.files || []);
-    if (files.length) addFilesFromRawEntries(files, opts);
-  });
-}
-
-function bindDropzone(dropzone) {
-  if (!dropzone) return;
-  let dragDepth = 0;
-  dropzone.addEventListener("dragenter", (ev) => {
-    ev.preventDefault();
-    if (isUploading) return;
-    dragDepth += 1;
-    dropzone.classList.add("is-dragover");
-  });
-  dropzone.addEventListener("dragover", (ev) => ev.preventDefault());
-  dropzone.addEventListener("dragleave", (ev) => {
-    ev.preventDefault();
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dropzone.classList.remove("is-dragover");
-  });
-  dropzone.addEventListener("drop", async (ev) => {
-    ev.preventDefault();
-    dragDepth = 0;
-    dropzone.classList.remove("is-dragover");
-    if (isUploading) return;
-    const entries = await extractDroppedEntries(ev.dataTransfer);
-    if (entries.length) addFilesFromRawEntries(entries);
-  });
 }
 
 export function initUpload(hooks = {}) {
   uploadCallbacks = { ...uploadCallbacks, ...hooks };
-
   uploadModalHandle = registerModal({
     backdropId: "uploadModalBackdrop",
     closeIds: ["closeUploadModalBtn", "cancelUploadModalBtn"],
     canClose: () => !isUploading,
-    onClose: () => {
-      if (!isUploading) setError("uploadModalError", "");
-    },
+    onClose: () => { if (!isUploading) setError("uploadModalError", ""); },
   });
 
   byId("uploadTabServerFolder")?.addEventListener("click", () => {
@@ -657,26 +385,21 @@ export function initUpload(hooks = {}) {
     ["uploadTypeTvBtn", () => { mediaType = "tv"; }],
     ["uploadTypeMovieBtn", () => { mediaType = "movie"; }],
     ["uploadDestNewBtn", () => { tvDestMode = "new"; }],
-    [
-      "uploadDestExistingBtn",
-      () => {
-        if (!getManageableTvShows().length) return false;
-        tvDestMode = "existing";
-      },
-    ],
+    ["uploadDestExistingBtn", () => { if (!getManageableTvShows().length) return false; tvDestMode = "existing"; }],
     ["uploadVisSharedBtn", () => { visibility = "shared"; }],
     ["uploadVisPrivateBtn", () => { visibility = "private"; }],
   ];
   for (const [id, apply] of toggles) {
     byId(id)?.addEventListener("click", () => {
       if (isUploading || apply() === false) return;
-      syncUploadFormUI();
+      syncForm();
     });
   }
 
-  bindFilePicker("uploadChooseFilesBtn", "uploadFilesInput");
-  bindFilePicker("uploadChooseFolderBtn", "uploadFolderInput", { replace: true });
-  bindDropzone(byId("uploadDropzone"));
+  const pickerHooks = { isUploading: () => isUploading, onFiles: addFilesFromRawEntries };
+  bindFilePicker("uploadChooseFilesBtn", "uploadFilesInput", pickerHooks);
+  bindFilePicker("uploadChooseFolderBtn", "uploadFolderInput", { ...pickerHooks, opts: { replace: true } });
+  bindDropzone(byId("uploadDropzone"), pickerHooks);
 
   byId("uploadFileList")?.addEventListener("click", (ev) => {
     if (isUploading) return;
@@ -685,8 +408,8 @@ export function initUpload(hooks = {}) {
     const idx = Number(btn.dataset.removeUploadIdx);
     if (Number.isInteger(idx) && idx >= 0 && idx < selectedItems.length) {
       selectedItems.splice(idx, 1);
-      renderSelectedFilesUI();
-      syncUploadFormUI();
+      renderFiles();
+      syncForm();
     }
   });
 
@@ -695,8 +418,8 @@ export function initUpload(hooks = {}) {
     selectedItems = [];
     skippedUnsupportedCount = 0;
     setError("uploadModalError", "");
-    renderSelectedFilesUI();
-    syncUploadFormUI();
+    renderFiles();
+    syncForm();
   });
 
   byId("startUploadBtn")?.addEventListener("click", startUpload);

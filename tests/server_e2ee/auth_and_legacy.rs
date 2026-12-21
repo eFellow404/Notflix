@@ -212,3 +212,17 @@ async fn vault_legacy_db_detection() {
         .unwrap();
     assert!(!fresh.has_legacy_plaintext_data().unwrap());
 }
+
+#[tokio::test]
+async fn sw_media_virtual_paths_return_404_instead_of_spa_html() {
+    let h = E2eeHarness::new();
+
+    for path in ["/e2ee-media/test-blob", "/offline-media/test-blob"] {
+        let (st, _, _) = h.send("GET", path, &[], Vec::new()).await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "Expected 404 (not SPA fallback HTML) on GET {path}"
+        );
+    }
+}

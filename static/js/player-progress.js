@@ -101,13 +101,28 @@ export function fireBackgroundProgressSave(snapshot) {
         snapshot.payload
       );
       if (state.offlineMode) {
-        return saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState).catch(
-          () => null
-        );
+        return saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+          queuePending: true,
+        }).catch(() => null);
       }
-      return saveVaultUserState(snapshot.vaultItemId, nextState, { useBeacon: true }).catch(
-        () => null
-      );
+      const epIsOffline = isEpisodeOffline(snapshot.epId);
+      return saveVaultUserState(snapshot.vaultItemId, nextState, { useBeacon: true })
+        .then(() => {
+          if (epIsOffline) {
+            return saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+              queuePending: false,
+            }).catch(() => null);
+          }
+          return null;
+        })
+        .catch(() => {
+          if (epIsOffline) {
+            return saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+              queuePending: true,
+            }).catch(() => null);
+          }
+          return null;
+        });
     }
     return null;
   }
@@ -145,13 +160,26 @@ export async function saveCurrentProgress({ immediate = false, watched = null, u
       snapshot.payload
     );
     updateEpisodeProgressBarDOM(updatedEp);
-    if (state.offlineMode || isEpisodeOffline(snapshot.epId)) {
-      await saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState).catch(() => null);
-      if (state.offlineMode) return;
+    if (state.offlineMode) {
+      await saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+        queuePending: true,
+      }).catch(() => null);
+      return;
     }
+    const epIsOffline = isEpisodeOffline(snapshot.epId);
     try {
       await saveVaultUserState(snapshot.vaultItemId, nextState, { useBeacon });
+      if (epIsOffline) {
+        await saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+          queuePending: false,
+        }).catch(() => null);
+      }
     } catch {
+      if (epIsOffline) {
+        await saveOfflineProgressLocal(snapshot.epId, snapshot.payload, nextState, {
+          queuePending: true,
+        }).catch(() => null);
+      }
       // Non-fatal during periodic saves
     }
     return;

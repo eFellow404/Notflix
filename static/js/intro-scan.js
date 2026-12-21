@@ -2,6 +2,7 @@
 
 import { api, encodePath, showToast } from "./utils.js";
 import { getEpisodeById, setLinkedList, state } from "./state.js";
+import { getMediaProvider } from "./provider.js";
 import { runBrowserIntroDetection } from "./client-media.js";
 import {
   buildVaultShowData,
@@ -9,7 +10,9 @@ import {
   ensureSwKeyForBlob,
   getVaultBlobMeta,
   getVaultItemEntry,
+  getVaultUserState,
   saveVaultItemMetadata,
+  saveVaultUserState,
 } from "./vault-api.js";
 
 const POLL_INTERVAL_MS = 1200;
@@ -132,7 +135,18 @@ async function pollIntroStatus(
 }
 
 export async function syncIntroScanStatus(showId) {
-  if (state.e2eeEnabled) return;
+  const { mode } = getMediaProvider();
+  if (mode === "offline") return;
+  if (mode === "e2ee") {
+    if (state.introScanning) return;
+    const eps = state.linkedList?.episodes || [];
+    const canManage = state.activeShow?.can_manage !== false;
+    if (!state.activeShow?.intro_scanned_at && eps.length >= 2 && canManage) {
+      const token = ++state.introScanToken;
+      await runE2eeIntroDetection(showId, { token, silent: true, clearUserOverrides: false });
+    }
+    return;
+  }
   const token = ++state.introScanToken;
 
   try {
@@ -170,6 +184,7 @@ async function prepareE2eeScanInputs(showId, metaEps, token) {
 
     inputs.push({
       id: ep.id,
+      filename: ep.filename || ep.title || "",
       season: ep.season ?? 1,
       durationSec: ep.duration_sec || 0,
       fileOrUrl: `/e2ee-media/${encodeURIComponent(ep.blob_id)}`,
@@ -187,26 +202,72 @@ function mergeE2eeIntroResults(metaEps, resultMap) {
     if (!r) return ep;
     const hasIntro = r.intro_start_sec !== null && r.intro_end_sec !== null;
     if (hasIntro) detectedCount += 1;
+    const hasOutro = r.outro_start_sec !== null && r.outro_start_sec !== undefined;
     return {
       ...ep,
+      ...(Array.isArray(r.probed_chapters) ? { chapters: r.probed_chapters } : {}),
       intro_start_sec: hasIntro ? r.intro_start_sec : ep.intro_start_sec ?? null,
       intro_end_sec: hasIntro ? r.intro_end_sec : ep.intro_end_sec ?? null,
       intro_confidence: hasIntro ? r.intro_confidence ?? null : ep.intro_confidence ?? null,
-      intro_source: hasIntro ? r.intro_source || "visual" : ep.intro_source || "none",
-      outro_start_sec:
-        r.outro_start_sec !== null && r.outro_start_sec !== undefined
-          ? r.outro_start_sec
-          : ep.outro_start_sec ?? null,
-      outro_source:
-        r.outro_start_sec !== null && r.outro_start_sec !== undefined
-          ? r.outro_source || "visual"
-          : ep.outro_source || "none",
+      intro_source: hasIntro ? r.intro_source || "audio" : ep.intro_source || "none",
+      outro_start_sec: hasOutro ? r.outro_start_sec : ep.outro_start_sec ?? null,
+      outro_source: hasOutro ? r.outro_source || "audio" : ep.outro_source || "none",
     };
   });
   return { nextEps, detectedCount };
 }
 
-async function runE2eeIntroDetection(showId, { token, silent = false } = {}) {
+async function clearStaleUserIntroOverrides(showId, resultMap) {
+  const curState = getVaultUserState(showId);
+  const existingEps = curState?.episodes && typeof curState.episodes === "object"
+    ? curState.episodes
+    : {};
+  let changed = false;
+  const nextEpisodes = { ...existingEps };
+
+  for (const [epId, r] of resultMap.entries()) {
+    if (!r || r.intro_start_sec === null || r.intro_end_sec === null) continue;
+    const epSt = existingEps[epId];
+    if (!epSt || typeof epSt !== "object") continue;
+    const hasOverride =
+      epSt.intro_cleared === true ||
+      epSt.intro_start_sec !== undefined ||
+      epSt.intro_end_sec !== undefined;
+    if (!hasOverride) continue;
+
+    const cleaned = { ...epSt };
+    delete cleaned.intro_cleared;
+    delete cleaned.intro_start_sec;
+    delete cleaned.intro_end_sec;
+    delete cleaned.intro_source;
+    nextEpisodes[epId] = cleaned;
+    changed = true;
+  }
+
+  if (changed) {
+    await saveVaultUserState(showId, {
+      ...curState,
+      version: 1,
+      episodes: nextEpisodes,
+    });
+  }
+}
+
+function formatE2eeStageProgress({ stage, current, total }) {
+  const labels = {
+    chapters: "chapters",
+    audio: "audio",
+    outro: "outro",
+    visual: "visual",
+  };
+  const label = labels[stage] || stage || "media";
+  return `Scanning ${label} (${current}/${total})…`;
+}
+
+async function runE2eeIntroDetection(
+  showId,
+  { token, silent = false, clearUserOverrides = !silent } = {},
+) {
   const entry = getVaultItemEntry(showId);
   const metaEps = Array.isArray(entry?.metadata?.episodes) ? entry.metadata.episodes : [];
   if (!entry || metaEps.length < 2) return;
@@ -219,11 +280,11 @@ async function runE2eeIntroDetection(showId, { token, silent = false } = {}) {
     if (!inputs || isScanCancelled(token, showId)) return;
 
     const resultMap = await runBrowserIntroDetection(inputs, {
-      enableAudio: false,
+      enableAudio: true,
       enableVisualFallback: true,
-      onProgress: ({ stage, current, total }) => {
+      onProgress: (progress) => {
         if (isScanCancelled(token, showId)) return;
-        scanHooks.refreshIntroUI(`Scanning ${stage} (${current}/${total})…`);
+        scanHooks.refreshIntroUI(formatE2eeStageProgress(progress));
       },
     });
     if (isScanCancelled(token, showId)) return;
@@ -234,6 +295,9 @@ async function runE2eeIntroDetection(showId, { token, silent = false } = {}) {
       intro_scanned_at: new Date().toISOString(),
       episodes: nextEps,
     });
+    if (clearUserOverrides && detectedCount > 0) {
+      await clearStaleUserIntroOverrides(showId, resultMap);
+    }
     const data = await buildVaultShowData(showId);
     if (isScanCancelled(token, showId)) return;
     applyShowIntroResponse(data);
@@ -252,9 +316,11 @@ async function runE2eeIntroDetection(showId, { token, silent = false } = {}) {
 }
 
 export async function runIntroDetection(showId, { force = false, silent = false } = {}) {
+  const { mode } = getMediaProvider();
+  if (mode === "offline") return;
   const token = ++state.introScanToken;
-  if (state.e2eeEnabled) {
-    await runE2eeIntroDetection(showId, { token, silent });
+  if (mode === "e2ee") {
+    await runE2eeIntroDetection(showId, { token, silent, clearUserOverrides: !silent });
     return;
   }
 

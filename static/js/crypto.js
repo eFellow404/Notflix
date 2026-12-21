@@ -116,6 +116,7 @@ export function lockVault() {
     if (entry?.raw) zeroizeBytes(entry.raw);
   }
   vault.itemKeys.clear();
+  swRegisteredKeys.clear();
   vault.masterKey = null;
   vault.pqPrivateKeyB64 = null;
   vault.userStateKey = null;
@@ -344,6 +345,35 @@ export async function unwrapItemKey(kemCiphertextB64, wrappedItemKeyB64) {
 // Service Worker key registration
 // ---------------------------------------------------------------------------
 
+// Strictly RAM-only cache of blob keys registered with the Service Worker so
+// keys can be re-supplied on demand after an idle SW restart.
+const swRegisteredKeys = new Map(); // blobId -> { blobKey, header, mimeType }
+
+if (typeof navigator !== "undefined" && navigator.serviceWorker) {
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const data = event.data;
+    if (!data || data.type !== "REQUEST_E2EE_KEY" || !data.blobId) return;
+    const port = event.ports?.[0];
+    if (!port) return;
+    const id = String(data.blobId);
+    const rec = isVaultUnlocked() ? swRegisteredKeys.get(id) : null;
+    if (!rec) {
+      port.postMessage({ ok: false });
+      return;
+    }
+    port.postMessage({
+      ok: true,
+      key: rec.blobKey,
+      header: {
+        ...rec.header,
+        baseNonce: new Uint8Array(rec.header.baseNonce),
+        blobIdBytes: new Uint8Array(rec.header.blobIdBytes),
+      },
+      mimeType: rec.mimeType,
+    });
+  });
+}
+
 async function getActiveServiceWorker() {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
   if (navigator.serviceWorker.controller) {
@@ -351,7 +381,25 @@ async function getActiveServiceWorker() {
   }
   try {
     const reg = await navigator.serviceWorker.ready;
-    return reg?.active || null;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => {
+        if (navigator.serviceWorker.controller) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          navigator.serviceWorker.removeEventListener("controllerchange", finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 2000);
+        navigator.serviceWorker.addEventListener("controllerchange", finish, { once: true });
+      });
+    }
+    return navigator.serviceWorker.controller || reg?.active || null;
   } catch {
     return null;
   }
@@ -363,9 +411,6 @@ export async function registerBlobKeyWithSW(
   header,
   mimeType = "application/octet-stream",
 ) {
-  const sw = await getActiveServiceWorker();
-  if (!sw) return false;
-
   const clonedHeader = {
     version: header.version,
     chunkSize: header.chunkSize,
@@ -375,6 +420,19 @@ export async function registerBlobKeyWithSW(
     chunkCount: header.chunkCount,
     cipherSize: header.cipherSize,
   };
+
+  swRegisteredKeys.set(String(blobId), {
+    blobKey,
+    header: {
+      ...clonedHeader,
+      baseNonce: new Uint8Array(clonedHeader.baseNonce),
+      blobIdBytes: new Uint8Array(clonedHeader.blobIdBytes),
+    },
+    mimeType,
+  });
+
+  const sw = await getActiveServiceWorker();
+  if (!sw) return false;
 
   return new Promise((resolve) => {
     const channel = new MessageChannel();
@@ -402,6 +460,7 @@ export async function registerBlobKeyWithSW(
 }
 
 export async function clearSWKeys() {
+  swRegisteredKeys.clear();
   const sw = await getActiveServiceWorker();
   if (!sw) return false;
   try {

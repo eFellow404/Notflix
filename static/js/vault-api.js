@@ -1,8 +1,9 @@
 // Zero-knowledge E2EE vault API & client-side state/metadata facade.
 // All decryption, key unwrapping, and object URL caching happen strictly in RAM.
 
-import { MEDIA_CACHE_NAME, api, byId, encodePath, showToast } from "./utils.js";
+import { api, byId, encodePath, showToast } from "./utils.js";
 import { state } from "./state.js";
+import { readOfflineCipherBlob } from "./offline-store.js";
 import {
   b64UrlToBytes,
   blobIdBytesToUuid,
@@ -296,17 +297,9 @@ export async function deleteVaultItem(itemId) {
 }
 
 async function readCipherBlobFromCacheOrNetwork(blobId) {
-  const cacheKey = `/offline-media/${encodeURIComponent(String(blobId))}`;
-  if (typeof caches !== "undefined") {
-    try {
-      const cache = await caches.open(MEDIA_CACHE_NAME);
-      const cached = await cache.match(cacheKey);
-      if (cached) {
-        return await cached.blob();
-      }
-    } catch {
-      // Fall through to network
-    }
+  const cachedBlob = await readOfflineCipherBlob(blobId).catch(() => null);
+  if (cachedBlob) {
+    return cachedBlob;
   }
   const res = await fetch(`/api/vault/blobs/${encodePath(blobId)}/stream`, {
     credentials: "same-origin",

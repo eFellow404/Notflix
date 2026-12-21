@@ -2,6 +2,7 @@
 
 import { byId, encodePath } from "./utils.js";
 import { state } from "./state.js";
+import { getProviderCapabilities } from "./provider.js";
 import {
   abortPreviewFetch,
   clearFallbackQueues,
@@ -182,7 +183,9 @@ export function loadDirectStoryboard(episodeId, imageUrl, meta) {
 }
 
 async function fetchStoryboard(episodeId, durationSec) {
-  if (!episodeId || activeEpisodeId !== episodeId || state.e2eeEnabled) return;
+  if (!episodeId || activeEpisodeId !== episodeId || !getProviderCapabilities().canUseServerPreview) {
+    return;
+  }
 
   if (storyboardFetchController) {
     storyboardFetchController.abort();
@@ -241,14 +244,14 @@ export function resetPreviewForEpisode(episode, durationSec = 0) {
   hidePreviewFrame();
 
   activeEpisodeId = episode ? episode.id : null;
-  if (!episode || state.e2eeEnabled) return;
+  if (!episode || !getProviderCapabilities().canUseServerPreview) return;
 
   fetchStoryboard(episode.id, durationSec);
 }
 
 export function updatePreviewDuration(episodeId, durationSec) {
   if (
-    state.e2eeEnabled ||
+    !getProviderCapabilities().canUseServerPreview ||
     !episodeId ||
     activeEpisodeId !== episodeId ||
     spriteLoaded ||

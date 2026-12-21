@@ -106,7 +106,20 @@ function attachOfflineSource(video, canonical, loadToken, onError) {
   if (video) video.pause();
   clearHoverPreview();
   void (async () => {
-    const offlineSrc = await resolveOfflinePlaybackSource(canonical.id);
+    let offlineSrc = null;
+    try {
+      offlineSrc = await resolveOfflinePlaybackSource(canonical.id);
+    } catch (err) {
+      if (isLoadStale(loadToken, canonical.id)) return;
+      if (!state.offlineMode) {
+        if (state.e2eeEnabled) attachE2eeSource(video, canonical, loadToken, onError);
+        else attachNetworkSource(video, canonical);
+      } else {
+        showToast(`Could not play offline copy: ${err?.message || "Playback error"}`);
+        onError();
+      }
+      return;
+    }
     if (isLoadStale(loadToken, canonical.id)) {
       if (offlineSrc?.isObjectUrl) URL.revokeObjectURL(offlineSrc.url);
       return;
@@ -134,6 +147,7 @@ function attachOfflineSource(video, canonical, loadToken, onError) {
       if (state.e2eeEnabled) attachE2eeSource(video, canonical, loadToken, onError);
       else attachNetworkSource(video, canonical);
     } else {
+      showToast("Could not play offline copy: saved media is unavailable.");
       onError();
     }
   })();

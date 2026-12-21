@@ -2,6 +2,7 @@
 
 import { MEDIA_CACHE_NAME, encodePath, storageGet, storageSet } from "./utils.js";
 import { state } from "./state.js";
+import { createOfflineProfile } from "./types.js";
 import {
   getVaultItemKey,
   isVaultUnlocked,
@@ -30,12 +31,18 @@ export function cacheKeyForMedia(id) {
 
 /* ==================== OWNER SCOPE & PROFILE ==================== */
 
-export function saveOfflineProfile(authEnabled, user, e2eeEnabled = state.e2eeEnabled) {
-  const payload = {
-    authEnabled: Boolean(authEnabled),
-    e2eeEnabled: Boolean(e2eeEnabled),
-    user: user ? { id: user.id, username: user.username, role: user.role } : null,
-  };
+export function saveOfflineProfile(
+  authEnabled,
+  user,
+  e2eeEnabled = state.e2eeEnabled,
+  cryptoBundle = state.cryptoBundle,
+) {
+  const payload = createOfflineProfile({
+    authEnabled,
+    e2eeEnabled,
+    user,
+    cryptoBundle,
+  });
   storageSet(PROFILE_STORAGE_KEY, JSON.stringify(payload));
 }
 
@@ -145,16 +152,30 @@ export const idbDelete = (storeName, key) => idbRun(storeName, "readwrite", (s) 
 
 /* ==================== CACHE STORAGE & MEDIA HELPERS ==================== */
 
+const inFlightUnwraps = new Map();
+
 export async function getOrUnwrapKeyForOfflineRecord(rec) {
   const itemId = rec.vaultItemId || rec.showId;
-  let keyEntry = getVaultItemKey(itemId);
-  if (keyEntry) return keyEntry;
+  const key = String(itemId);
+  const existing = getVaultItemKey(itemId);
+  if (existing) return existing;
   if (!isVaultUnlocked() || !rec.kemCiphertextB64 || !rec.wrappedItemKeyB64) {
     return null;
   }
-  keyEntry = await unwrapItemKey(rec.kemCiphertextB64, rec.wrappedItemKeyB64);
-  setVaultItemKey(itemId, keyEntry);
-  return keyEntry;
+  if (inFlightUnwraps.has(key)) {
+    return inFlightUnwraps.get(key);
+  }
+  const promise = (async () => {
+    const keyEntry = await unwrapItemKey(rec.kemCiphertextB64, rec.wrappedItemKeyB64);
+    const alreadySet = getVaultItemKey(itemId);
+    if (alreadySet) return alreadySet;
+    setVaultItemKey(itemId, keyEntry);
+    return keyEntry;
+  })().finally(() => {
+    inFlightUnwraps.delete(key);
+  });
+  inFlightUnwraps.set(key, promise);
+  return promise;
 }
 
 export async function fetchCipherResponseForBlob(blobId) {
@@ -164,8 +185,15 @@ export async function fetchCipherResponseForBlob(blobId) {
       const cached = await cache.match(cacheKeyForMedia(blobId));
       if (cached) return cached;
     } catch {
-      // Fall through to network
+      // Fall through to IDB / network
     }
+  }
+  const idbEntry = await idbGet("media", blobId).catch(() => null);
+  if (idbEntry?.blob) {
+    return new Response(idbEntry.blob, {
+      status: 200,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
   }
   return fetch(`/api/vault/blobs/${encodePath(blobId)}/stream`, {
     credentials: "same-origin",
@@ -254,9 +282,6 @@ export async function storeStreamToCacheStorage(
   });
 
   const headers = new Headers({ "Content-Type": contentType });
-  if (trackProgress && item?.totalBytes > 0) {
-    headers.set("Content-Length", String(item.totalBytes));
-  }
   try {
     await cache.put(cacheKey, new Response(stream, { status: 200, headers }));
   } catch (err) {
@@ -304,37 +329,45 @@ export async function storeStreamToIndexedDb(
   return { storageKind: "idb", sizeBytes: blob.size };
 }
 
-export async function deleteStoredMedia(record) {
+export async function deleteStoredMedia(record, { excludeIds = null } = {}) {
   if (!record) return;
+  const toDeleteIds = [];
+  if (record.isE2ee && record.blobId) {
+    toDeleteIds.push(record.blobId);
+    const otherRecords = Array.from(savedRecords.values()).filter(
+      (r) => r.id !== record.id && !excludeIds?.has(r.id),
+    );
+    const referencedBlobs = new Set();
+    for (const r of otherRecords) {
+      if (r.blobId) referencedBlobs.add(r.blobId);
+      if (r.posterBlobId) referencedBlobs.add(r.posterBlobId);
+      for (const bid of r.auxBlobIds || []) referencedBlobs.add(bid);
+    }
+    const toClean = [...(record.auxBlobIds || [])];
+    if (record.posterBlobId) toClean.push(record.posterBlobId);
+    for (const bid of toClean) {
+      if (bid && !referencedBlobs.has(bid)) {
+        toDeleteIds.push(bid);
+      }
+    }
+  } else {
+    toDeleteIds.push(record.id);
+  }
+
+  const uniqueIds = [...new Set(toDeleteIds)];
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(MEDIA_CACHE_NAME);
-      if (record.isE2ee && record.blobId) {
-        await cache.delete(cacheKeyForMedia(record.blobId));
-        const otherRecords = Array.from(savedRecords.values()).filter((r) => r.id !== record.id);
-        const referencedBlobs = new Set();
-        for (const r of otherRecords) {
-          if (r.blobId) referencedBlobs.add(r.blobId);
-          if (r.posterBlobId) referencedBlobs.add(r.posterBlobId);
-          for (const bid of r.auxBlobIds || []) referencedBlobs.add(bid);
-        }
-        const toClean = [...(record.auxBlobIds || [])];
-        if (record.posterBlobId) toClean.push(record.posterBlobId);
-        for (const bid of toClean) {
-          if (bid && !referencedBlobs.has(bid)) {
-            await cache.delete(cacheKeyForMedia(bid));
-          }
-        }
-      } else {
-        await cache.delete(cacheKeyForMedia(record.id));
+      for (const bid of uniqueIds) {
+        await cache.delete(cacheKeyForMedia(bid));
       }
     } catch {
       // Ignore cache cleanup errors
     }
   }
-  await idbDelete("media", record.isE2ee && record.blobId ? record.blobId : record.id).catch(
-    () => {},
-  );
+  for (const bid of uniqueIds) {
+    await idbDelete("media", bid).catch(() => {});
+  }
 }
 
 /* ==================== RECORD QUERIES & SCOPE CLEANUP ==================== */
@@ -353,11 +386,12 @@ export async function refreshOfflineCache() {
 
 export async function clearOfflineForScope(scope) {
   const rows = await idbGetAll("episodes").catch(() => []);
-  for (const row of rows) {
-    if (row && row.ownerScope === scope) {
-      await deleteStoredMedia(row);
-      await idbDelete("episodes", row.id).catch(() => {});
-    }
+  const matchingRows = rows.filter((row) => row && row.ownerScope === scope);
+  const excludeIds = new Set(matchingRows.map((row) => row.id));
+  for (const row of matchingRows) {
+    await deleteStoredMedia(row, { excludeIds });
+    await idbDelete("episodes", row.id).catch(() => {});
+    savedRecords.delete(row.id);
   }
   const pending = await idbGetAll("pendingProgress").catch(() => []);
   for (const p of pending) {

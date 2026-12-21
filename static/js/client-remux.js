@@ -1,159 +1,256 @@
-// Client-side single-threaded FFmpeg WASM audio remuxer.
-// Uses embedded /static/wasm/ffmpeg/ffmpeg-core.{js,wasm} with zero CDN calls and no COOP/COEP headers.
+// Client-side single-threaded FFmpeg WASM worker client.
+// Runs embedded /static/wasm/ffmpeg/ffmpeg-core.{js,wasm} inside /static/js/ffmpeg-worker.js
+// with streaming BLOBFS / RANGEFS mounts so multi-GB videos never copy into RAM.
 
-const CORE_BASE_URL = "/static/wasm/ffmpeg/";
-const CORE_JS_URL = `${CORE_BASE_URL}ffmpeg-core.js`;
-const MAX_CLIENT_REMUX_BYTES = 1.5 * 1024 * 1024 * 1024; // 1.5 GiB browser RAM safety guard
+const WORKER_URL = "/static/js/ffmpeg-worker.js";
+const MAX_CLIENT_REMUX_BYTES = 1.5 * 1024 * 1024 * 1024; // 1.5 GiB output safety guard for remux
+const DEFAULT_EXTRACT_TIMEOUT_MS = 120000;
 
-let coreInstance = null;
-let coreLoadPromise = null;
-let remuxQueue = Promise.resolve();
+let worker = null;
+let workerLoaded = false;
+let nextMsgId = 1;
+let activeJob = null;
+let jobQueue = Promise.resolve();
+
+function resetWorker(err) {
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      // ignore termination errors
+    }
+    worker = null;
+  }
+  workerLoaded = false;
+
+  if (activeJob) {
+    const job = activeJob;
+    activeJob = null;
+    if (job.timer) clearTimeout(job.timer);
+    job.reject(err instanceof Error ? err : new Error(String(err || "FFmpeg worker failed.")));
+  }
+}
+
+function ensureWorker() {
+  if (worker) return worker;
+  const instance = new Worker(WORKER_URL, { type: "module" });
+  instance.onmessage = (event) => {
+    const data = event.data || {};
+    if (!activeJob || data.id !== activeJob.id) return;
+
+    if (data.type === "progress") {
+      if (typeof activeJob.onProgress === "function") {
+        activeJob.onProgress({
+          progress: Number.isFinite(data.progress) ? data.progress : 0,
+          timeUs: Number.isFinite(data.timeUs) ? data.timeUs : 0,
+        });
+      }
+      return;
+    }
+
+    const job = activeJob;
+    activeJob = null;
+    if (job.timer) clearTimeout(job.timer);
+
+    if (data.ok) {
+      workerLoaded = true;
+      job.resolve(data.result);
+    } else {
+      job.reject(new Error(data.error || "FFmpeg worker operation failed."));
+    }
+  };
+  instance.onerror = (event) => {
+    const msg = event?.message || "FFmpeg worker encountered a fatal error.";
+    resetWorker(new Error(msg));
+  };
+  instance.onmessageerror = () => {
+    resetWorker(new Error("FFmpeg worker message deserialization failed."));
+  };
+  worker = instance;
+  return instance;
+}
+
+function enqueueWorkerJob(op, args, { onProgress = null, timeoutMs = 0 } = {}) {
+  const run = () =>
+    new Promise((resolve, reject) => {
+      const id = nextMsgId++;
+      let w;
+      try {
+        w = ensureWorker();
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      const job = { id, resolve, reject, onProgress, timer: null };
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        job.timer = setTimeout(() => {
+          if (activeJob && activeJob.id === id) {
+            resetWorker(new Error(`FFmpeg worker op "${op}" timed out after ${timeoutMs}ms.`));
+          }
+        }, timeoutMs);
+      }
+
+      activeJob = job;
+      try {
+        w.postMessage({ id, op, args });
+      } catch (err) {
+        if (job.timer) clearTimeout(job.timer);
+        if (activeJob && activeJob.id === id) activeJob = null;
+        reject(err);
+      }
+    });
+
+  const next = jobQueue.then(run, run);
+  jobQueue = next.catch(() => {});
+  return next;
+}
+
+function isBlobLike(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof value.slice === "function" &&
+    typeof value.arrayBuffer === "function"
+  );
+}
+
+function buildSourceArgs(fileOrUrl, filename = "") {
+  if (isBlobLike(fileOrUrl)) {
+    return {
+      sourceKind: "blob",
+      blob: fileOrUrl,
+      filename: filename || fileOrUrl.name || "",
+    };
+  }
+  if (typeof fileOrUrl === "string" && fileOrUrl.trim()) {
+    return {
+      sourceKind: "url",
+      url: fileOrUrl.trim(),
+      filename: filename || "",
+    };
+  }
+  return null;
+}
 
 export function isClientRemuxLoaded() {
-  return coreInstance !== null;
+  return worker !== null && workerLoaded;
 }
 
 export async function preloadClientRemux() {
-  return loadCore();
-}
-
-async function loadCore() {
-  if (coreInstance) return coreInstance;
-  if (!coreLoadPromise) {
-    coreLoadPromise = (async () => {
-      const mod = await import(CORE_JS_URL);
-      const createFFmpegCore = mod?.default;
-      if (typeof createFFmpegCore !== "function") {
-        throw new Error("Embedded ffmpeg-core.js did not export createFFmpegCore.");
-      }
-      const instance = await createFFmpegCore({
-        mainScriptUrlOrBlob: CORE_JS_URL,
-        locateFile: (path) => `${CORE_BASE_URL}${path}`,
-      });
-      coreInstance = instance;
-      return instance;
-    })().catch((err) => {
-      coreLoadPromise = null;
-      throw err;
-    });
-  }
-  return coreLoadPromise;
-}
-
-function fileExtension(name) {
-  const m = String(name || "").match(/(\.[a-z0-9]{1,8})$/i);
-  return m ? m[1].toLowerCase() : ".mkv";
-}
-
-function toMp4FileName(name) {
-  const base = String(name || "video").replace(/\.[^.]+$/, "");
-  return `${base || "video"}.mp4`;
-}
-
-function safeUnlink(core, path) {
-  try {
-    core.FS.unlink(path);
-  } catch {
-    // ignore missing files
-  }
+  return enqueueWorkerJob("preload", {});
 }
 
 /**
  * Remuxes a video file in-browser: copies video stream and transcodes the selected audio track to stereo AAC MP4.
- * Runs sequentially because Emscripten's single-threaded ffmpeg-core shares global state.
+ * Runs sequentially in a dedicated Module Web Worker using streaming BLOBFS input.
  */
 export function remuxVideoToAacMp4(
   fileOrBlob,
-  { audioIndex = 0, onProgress = null } = {},
+  { audioIndex = 0, onProgress = null, timeoutMs = 0 } = {},
 ) {
-  const run = async () => {
-    if (!fileOrBlob) {
-      throw new Error("No video file provided for client remuxing.");
-    }
-    if (fileOrBlob.size > MAX_CLIENT_REMUX_BYTES) {
-      throw new Error(
+  if (!isBlobLike(fileOrBlob)) {
+    return Promise.reject(new Error("No video file provided for client remuxing."));
+  }
+  if (fileOrBlob.size > MAX_CLIENT_REMUX_BYTES) {
+    return Promise.reject(
+      new Error(
         "This file is larger than 1.5 GB and may exceed browser RAM for in-browser audio conversion. Please remux locally before uploading.",
-      );
+      ),
+    );
+  }
+
+  const safeAudioIdx = Number.isInteger(audioIndex) && audioIndex >= 0 ? audioIndex : 0;
+  return enqueueWorkerJob(
+    "remux",
+    {
+      blob: fileOrBlob,
+      filename: fileOrBlob.name || "",
+      audioIndex: safeAudioIdx,
+    },
+    { onProgress, timeoutMs },
+  ).then(({ outBytes, outFileName }) => {
+    if (typeof onProgress === "function") {
+      onProgress({ progress: 1, timeUs: 0 });
     }
+    return new File([outBytes], outFileName, { type: "video/mp4" });
+  });
+}
 
-    const core = await loadCore();
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const ext = fileExtension(fileOrBlob.name);
-    const inName = `/notflix_in_${id}${ext}`;
-    const outName = `/notflix_out_${id}.mp4`;
-    const logs = [];
+/**
+ * Extracts 8 kHz mono 16-bit signed little-endian PCM from a File/Blob or HTTP Range URL
+ * using FFmpeg in the worker (streaming via BLOBFS or RANGEFS with no input file-size cap).
+ */
+export async function extractAudioPcm8kViaFfmpeg(
+  fileOrUrl,
+  { filename = "", startSec = 0, durationSec = 480, timeoutMs = DEFAULT_EXTRACT_TIMEOUT_MS } = {},
+) {
+  const sourceArgs = buildSourceArgs(fileOrUrl, filename);
+  if (!sourceArgs) return null;
 
-    const prevAudioIdx = Number.isInteger(audioIndex) && audioIndex >= 0 ? audioIndex : 0;
-    const outFileName = toMp4FileName(fileOrBlob.name);
-
-    try {
-      core.reset();
-      core.setLogger(({ type, message }) => {
-        if (type === "stderr" && message) {
-          logs.push(message);
-          if (logs.length > 40) logs.shift();
-        }
-      });
-      core.setProgress(({ progress, time }) => {
-        if (typeof onProgress === "function") {
-          const pct = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
-          onProgress({ progress: pct, timeUs: Number.isFinite(time) ? time : 0 });
-        }
-      });
-
-      const inputBytes = new Uint8Array(await fileOrBlob.arrayBuffer());
-      core.FS.writeFile(inName, inputBytes);
-
-      const exitCode = core.exec(
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        inName,
-        "-map",
-        "0:v:0",
-        "-map",
-        `0:a:${prevAudioIdx}?`,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        outName,
-      );
-
-      if (exitCode !== 0) {
-        const detail = logs.slice(-5).join(" ").trim();
-        throw new Error(
-          detail
-            ? `In-browser remux failed (code ${exitCode}): ${detail}`
-            : `In-browser remux failed (exit code ${exitCode}).`,
-        );
-      }
-
-      const outView = core.FS.readFile(outName);
-      // Copy out of Emscripten heap before unlinking so the File buffer stays independent.
-      const outBytes = new Uint8Array(outView.byteLength);
-      outBytes.set(outView);
-
-      if (typeof onProgress === "function") {
-        onProgress({ progress: 1, timeUs: 0 });
-      }
-      return new File([outBytes], outFileName, { type: "video/mp4" });
-    } finally {
-      core.setLogger(() => {});
-      core.setProgress(() => {});
-      safeUnlink(core, inName);
-      safeUnlink(core, outName);
+  try {
+    const res = await enqueueWorkerJob(
+      "extractAudioPcm8k",
+      {
+        ...sourceArgs,
+        startSec,
+        durationSec,
+      },
+      { timeoutMs },
+    );
+    if (!res?.pcmI16Le || res.pcmI16Le.byteLength === 0) {
+      return null;
     }
-  };
+    return {
+      pcmI16Le: res.pcmI16Le,
+      durationSec: Number.isFinite(res.durationSec) && res.durationSec > 0 ? res.durationSec : 0,
+    };
+  } catch {
+    return null;
+  }
+}
 
-  const next = remuxQueue.then(run, run);
-  remuxQueue = next.catch(() => {});
-  return next;
+/**
+ * Extracts low-resolution RGB24 video frames from a File/Blob or HTTP Range URL
+ * using FFmpeg in the worker (keyframe-only fast pass with full-decode fallback).
+ */
+export async function extractVisualRgb24ViaFfmpeg(
+  fileOrUrl,
+  {
+    filename = "",
+    startSec = 0,
+    durationSec = 480,
+    width = 16,
+    height = 12,
+    fps = 1,
+    timeoutMs = DEFAULT_EXTRACT_TIMEOUT_MS,
+  } = {},
+) {
+  const sourceArgs = buildSourceArgs(fileOrUrl, filename);
+  if (!sourceArgs) return null;
+
+  try {
+    const res = await enqueueWorkerJob(
+      "extractVisualRgb24",
+      {
+        ...sourceArgs,
+        startSec,
+        durationSec,
+        width,
+        height,
+        fps,
+      },
+      { timeoutMs },
+    );
+    if (!res?.rgb24 || res.rgb24.byteLength === 0) {
+      return null;
+    }
+    return {
+      rgb24: res.rgb24,
+      durationSec: Number.isFinite(res.durationSec) && res.durationSec > 0 ? res.durationSec : 0,
+      stepSec: Number.isFinite(res.stepSec) && res.stepSec > 0 ? res.stepSec : 1 / (fps || 1),
+    };
+  } catch {
+    return null;
+  }
 }

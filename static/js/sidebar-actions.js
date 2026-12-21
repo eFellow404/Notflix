@@ -1,17 +1,11 @@
 // Episode sidebar action handlers: offline toggling, manual reordering, episode selection,
-// folder rescanning, and smart-sort restoration (plaintext & zero-knowledge E2EE).
+// folder rescanning, and smart-sort restoration (delegated to active media provider).
 
-import { api, encodePath, onById, showToast, withButtonBusy } from "./utils.js";
+import { onById, showToast, withButtonBusy } from "./utils.js";
 import { findGroupKeyForEpisode } from "./seasons.js";
 import { getEpisodeById, setLinkedList, state } from "./state.js";
+import { getMediaProvider } from "./provider.js";
 import { saveSeasonOffline, toggleEpisodeOfflineAction } from "./offline.js";
-import { orderSelectedFiles } from "./client-media.js";
-import {
-  buildVaultShowData,
-  getVaultItemEntry,
-  saveVaultItemMetadata,
-  setVaultCurrentEpisode,
-} from "./vault-api.js";
 
 let actionHooks = {
   renderSeasonSidebar: () => {},
@@ -33,31 +27,15 @@ function applyRescanResult(res) {
 
 async function handleReorderEpisode(epId, targetIdx) {
   try {
-    if (state.e2eeEnabled) {
-      const itemId = state.activeShow.id;
-      const entry = getVaultItemEntry(itemId);
-      if (!entry || !Array.isArray(entry.metadata?.episodes)) return;
-      const nextEps = [...entry.metadata.episodes];
-      const fromIdx = nextEps.findIndex((e) => e.id === epId);
-      if (fromIdx < 0) return;
-      const [moved] = nextEps.splice(fromIdx, 1);
-      const clampedTarget = Math.max(0, Math.min(nextEps.length, targetIdx));
-      nextEps.splice(clampedTarget, 0, moved);
-      const nextMeta = { ...entry.metadata, manual_order: true, episodes: nextEps };
-      await saveVaultItemMetadata(itemId, nextMeta);
-      const data = await buildVaultShowData(itemId);
-      state.activeShow = data.show;
-      actionHooks.syncLinkedListState(data.linked_list, { notifyLinks: true });
-      actionHooks.renderSeasonSidebar();
-    } else {
-      const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/reorder`, {
-        method: "POST",
-        body: JSON.stringify({ episode_id: epId, target_index: targetIdx }),
-      });
+    const res = await getMediaProvider().reorderEpisode(state.activeShow.id, epId, targetIdx);
+    if (!res) return;
+    if (res.show) {
+      state.activeShow = res.show;
+    } else if (state.activeShow) {
       state.activeShow.manual_order = true;
-      actionHooks.syncLinkedListState(res.linked_list, { notifyLinks: true });
-      actionHooks.renderSeasonSidebar();
     }
+    actionHooks.syncLinkedListState(res.linked_list, { notifyLinks: true });
+    actionHooks.renderSeasonSidebar();
   } catch (err) {
     showToast(`Reorder failed: ${err.message}`);
   }
@@ -66,22 +44,14 @@ async function handleReorderEpisode(epId, targetIdx) {
 async function handleSelectEpisode(epId) {
   if (state.currentEpisode && state.currentEpisode.id === epId) return;
   await actionHooks.onBeforeEpisodeSwitch();
-  if (state.offlineMode || state.e2eeEnabled) {
-    if (state.linkedList) state.linkedList.current_id = epId;
-    if (state.e2eeEnabled && !state.offlineMode && state.activeShow?.id) {
-      void setVaultCurrentEpisode(state.activeShow.id, epId).catch(() => {});
-    }
-    const ep = getEpisodeById(epId);
-    if (ep) actionHooks.onEpisodeSelected(ep);
-    return;
-  }
   try {
-    const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/select`, {
-      method: "POST",
-      body: JSON.stringify({ episode_id: epId }),
-    });
-    setLinkedList(res.linked_list);
-    actionHooks.onEpisodeSelected(res.episode);
+    const res = await getMediaProvider().selectEpisode(state.activeShow.id, epId);
+    if (res?.linked_list) {
+      setLinkedList(res.linked_list);
+    }
+    if (res?.episode) {
+      actionHooks.onEpisodeSelected(res.episode);
+    }
   } catch (err) {
     showToast(`Failed to switch episode: ${err.message}`);
   }
@@ -111,55 +81,9 @@ async function handleEpisodeListClick(ev) {
 }
 
 async function handleResetSmartSort() {
-  if (state.e2eeEnabled) {
-    const itemId = state.activeShow.id;
-    const entry = getVaultItemEntry(itemId);
-    const metaEps = Array.isArray(entry?.metadata?.episodes) ? entry.metadata.episodes : [];
-    if (!entry || metaEps.length === 0) return;
-
-    const ordered = await orderSelectedFiles(
-      metaEps.map((ep) => ({
-        relative_path: ep.relative_path || ep.filename || ep.id,
-        file_size: Number(ep.file_size) || 0,
-      }))
-    );
-    const byRel = new Map(
-      metaEps.map((ep) => [String(ep.relative_path || ep.filename || ep.id), ep])
-    );
-    const usedIds = new Set();
-    const nextEps = [];
-    for (const item of Array.isArray(ordered) ? ordered : []) {
-      const existing = byRel.get(String(item.relative_path || ""));
-      if (!existing || usedIds.has(existing.id)) continue;
-      usedIds.add(existing.id);
-      nextEps.push({
-        ...existing,
-        title: item.title ?? existing.title,
-        season: item.season ?? existing.season,
-        episode_number: item.episode_number ?? existing.episode_number,
-        disc: item.disc ?? existing.disc,
-        is_extra: item.is_extra !== undefined ? Boolean(item.is_extra) : existing.is_extra,
-        display_code: item.display_code ?? existing.display_code,
-      });
-    }
-    for (const ep of metaEps) {
-      if (!usedIds.has(ep.id)) nextEps.push(ep);
-    }
-
-    await saveVaultItemMetadata(itemId, {
-      ...entry.metadata,
-      manual_order: false,
-      episodes: nextEps,
-    });
-    const data = await buildVaultShowData(itemId);
-    applyRescanResult(data);
-  } else {
-    const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/rescan`, {
-      method: "POST",
-      body: JSON.stringify({ reset_order: true }),
-    });
-    applyRescanResult(res);
-  }
+  const res = await getMediaProvider().resetSmartOrder(state.activeShow.id);
+  if (!res) return;
+  applyRescanResult(res);
   showToast("Restored automatic episode order", "success");
 }
 
@@ -229,10 +153,8 @@ export function bindSidebarActions(hooks = {}) {
     if (!state.activeShow) return;
     await withButtonBusy(rescanShowBtn, "Scanning…", async () => {
       try {
-        const res = await api(`/api/shows/${encodePath(state.activeShow.id)}/rescan`, {
-          method: "POST",
-          body: JSON.stringify({ reset_order: false }),
-        });
+        const res = await getMediaProvider().rescanShow(state.activeShow.id, { resetOrder: false });
+        if (!res) return;
         applyRescanResult(res);
         showToast(`Rescanned: +${res.diff.added} added, -${res.diff.removed} removed`, "success");
       } catch (err) {

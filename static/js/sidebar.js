@@ -1,10 +1,10 @@
 // Watch-view episode & season sidebar rendering facade.
 
-import { byId, createProgressTrack, el, encodePath, formatTime } from "./utils.js";
+import { byId, createProgressTrack, el, formatTime } from "./utils.js";
 import { compactEpisodeBadge, findGroupKeyForEpisode } from "./seasons.js";
 import { getEpisodeById, setLinkedList, state } from "./state.js";
+import { getMediaProvider, getProviderCapabilities } from "./provider.js";
 import { getDownloadStatus } from "./offline.js";
-import { ensureVaultThumbUrl } from "./vault-api.js";
 import { bindSidebarActions } from "./sidebar-actions.js";
 
 let callbacks = {
@@ -147,39 +147,37 @@ function formatEpisodeMetaTime(ep) {
 }
 
 function createEpisodeThumbnail(ep) {
-  if (state.offlineMode) return null;
-  if (state.e2eeEnabled) {
-    if (!ep.thumb_blob_id) return null;
-    const img = el("img", { className: "ep-thumb", alt: "" });
-    const cached = state.vaultThumbUrls.get(ep.thumb_blob_id);
-    if (cached) {
-      img.src = cached;
+  const thumb = getMediaProvider().getEpisodeThumbSource(state.activeShow?.id, ep);
+  if (!thumb.url && typeof thumb.loadAsync !== "function") return null;
+
+  const imgAttrs = { className: "ep-thumb", alt: "" };
+  if (thumb.lazy) imgAttrs.loading = "lazy";
+  const img = el("img", imgAttrs);
+
+  if (thumb.url) {
+    if (!thumb.lazy) {
+      img.src = thumb.url;
       img.classList.add("loaded");
       return img;
     }
-    const itemId = state.activeShow?.id;
-    void ensureVaultThumbUrl(itemId, ep.thumb_blob_id).then((url) => {
-      if (!url || !img.isConnected) {
-        if (!url) img.remove();
-        return;
-      }
-      img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
-      img.addEventListener("error", () => img.remove(), { once: true });
-      img.src = url;
-    });
+    img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
+    img.addEventListener("error", () => img.remove(), { once: true });
+    img.src = thumb.url;
+    if (img.complete && img.naturalWidth > 0) {
+      img.classList.add("loaded");
+    }
     return img;
   }
-  const img = el("img", {
-    className: "ep-thumb",
-    loading: "lazy",
-    alt: "",
+
+  void thumb.loadAsync().then((url) => {
+    if (!url || !img.isConnected) {
+      if (!url) img.remove();
+      return;
+    }
+    img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
+    img.addEventListener("error", () => img.remove(), { once: true });
+    img.src = url;
   });
-  img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
-  img.addEventListener("error", () => img.remove(), { once: true });
-  img.src = `/api/episodes/${encodePath(ep.id)}/thumbnail`;
-  if (img.complete && img.naturalWidth > 0) {
-    img.classList.add("loaded");
-  }
   return img;
 }
 
@@ -232,7 +230,7 @@ function buildEpisodeRow(ep, { activeId, groupKind, isSearching, allowReorder, l
   const showProgress = isActive || (ep.progress_percent > 0 && ep.progress_percent < 100);
 
   let offlineBtn = null;
-  if (!allowReorder && !state.offlineMode) {
+  if (!allowReorder && getProviderCapabilities().canSaveOffline) {
     offlineBtn = el("button", {
       className: "ep-offline-btn",
       type: "button",
@@ -383,12 +381,14 @@ export function renderSeasonSidebar({ scrollToActive = false } = {}) {
     state.activeGroupKey = findGroupKeyForEpisode(groups, state.currentEpisode?.id);
   }
 
-  const canManage = state.activeShow.can_manage !== false && !state.offlineMode;
-  byId("downloadSeasonBtn")?.classList.toggle("hidden", state.offlineMode);
-  byId("rescanShowBtn")?.classList.toggle("hidden", !canManage || state.e2eeEnabled);
+  const caps = getProviderCapabilities();
+  const canManage = state.activeShow.can_manage !== false && caps.canManageShows;
+  const canReorder = canManage && caps.canReorder;
+  byId("downloadSeasonBtn")?.classList.toggle("hidden", !caps.canSaveOffline);
+  byId("rescanShowBtn")?.classList.toggle("hidden", !canManage || !caps.canRescanFolder);
   const toggleReorderBtn = byId("toggleReorderBtn");
-  toggleReorderBtn?.classList.toggle("hidden", !canManage);
-  if (!canManage) state.reorderMode = false;
+  toggleReorderBtn?.classList.toggle("hidden", !canReorder);
+  if (!canReorder) state.reorderMode = false;
 
   const reorderBanner = byId("reorderBanner");
   if (state.reorderMode) {

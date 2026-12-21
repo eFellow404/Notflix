@@ -1,18 +1,20 @@
 // Library view facade: data loading, filtering, watch-history I/O, and event wiring.
 
 import {
-  api,
   byId,
-  encodePath,
   onById,
-  parseErrorResponse,
   pluralize,
   setHidden,
   showToast,
   triggerBrowserDownload,
   withButtonBusy,
 } from "./utils.js";
-import { state } from "./state.js";
+import { setShowsList, state } from "./state.js";
+import {
+  getMediaProvider,
+  getProviderCapabilities,
+  offlineProvider,
+} from "./provider.js";
 import {
   closeOpenModal,
   initLibraryModals,
@@ -21,12 +23,7 @@ import {
   openDeleteModal,
   openRenameModal,
 } from "./library-modals.js";
-import { buildOfflineLibraryShows, getOfflineCount } from "./offline.js";
-import {
-  exportVaultWatchHistoryJson,
-  importVaultWatchHistoryJson,
-  loadVaultLibrary,
-} from "./vault-api.js";
+import { getOfflineCount } from "./offline.js";
 import {
   hasBothMediaTypes,
   renderContinueStrip,
@@ -41,25 +38,15 @@ let callbacks = {
 };
 
 export async function loadLibrary() {
-  if (state.offlineMode) {
-    state.shows = await buildOfflineLibraryShows();
-    renderLibrary();
-    return;
-  }
+  const provider = getMediaProvider();
   try {
-    if (state.e2eeEnabled) {
-      state.shows = await loadVaultLibrary();
-      renderLibrary();
-      return;
-    }
-    const data = await api("/api/shows");
-    state.shows = data.shows || [];
+    setShowsList(await provider.loadLibrary());
     renderLibrary();
   } catch (err) {
     if (err.status === 401 && state.authEnabled) return;
-    if (!err.status && getOfflineCount() > 0) {
+    if (!err.status && getOfflineCount() > 0 && provider.mode !== "offline") {
       state.offlineMode = true;
-      state.shows = await buildOfflineLibraryShows();
+      setShowsList(await offlineProvider.loadLibrary());
       renderLibrary();
       showToast("Connection lost — switched to Offline Mode.");
       return;
@@ -84,9 +71,10 @@ export function resetLibraryFilters() {
 }
 
 export function renderLibrary() {
+  const caps = getProviderCapabilities();
   byId("offlineModeBanner")?.classList.toggle("hidden", !state.offlineMode);
-  byId("openAddModalBtn")?.classList.toggle("hidden", state.offlineMode);
-  document.querySelector(".library-io-actions")?.classList.toggle("hidden", state.offlineMode);
+  byId("openAddModalBtn")?.classList.toggle("hidden", !caps.canManageShows);
+  document.querySelector(".library-io-actions")?.classList.toggle("hidden", !caps.canExportHistory);
 
   const allShows = state.shows;
   if (allShows.length === 0) {
@@ -110,17 +98,7 @@ export function renderLibrary() {
 
 async function exportWatchHistory() {
   try {
-    let blob;
-    if (state.e2eeEnabled) {
-      const data = exportVaultWatchHistoryJson();
-      blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    } else {
-      const res = await fetch("/api/library/export");
-      if (!res.ok) {
-        throw new Error(await parseErrorResponse(res, `Export failed (${res.status})`));
-      }
-      blob = await res.blob();
-    }
+    const blob = await getMediaProvider().exportWatchHistory();
     const url = URL.createObjectURL(blob);
     triggerBrowserDownload(url, "notflix-watch-history.json");
     setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -138,12 +116,7 @@ async function importWatchHistory(file) {
     } catch {
       throw new Error("Selected file is not valid JSON.");
     }
-    const res = state.e2eeEnabled
-      ? await importVaultWatchHistoryJson(parsed)
-      : await api("/api/library/import", {
-          method: "POST",
-          body: JSON.stringify(parsed),
-        });
+    const res = await getMediaProvider().importWatchHistory(parsed);
     const s = res.summary || {};
     const matchedShows = s.matched_shows ?? s.shows_matched ?? 0;
     const updatedEps = s.updated_episodes ?? s.episodes_updated ?? 0;
@@ -183,10 +156,8 @@ async function handleShowsGridClick(ev) {
     const showId = rescanBtn.dataset.rescanShow;
     await withButtonBusy(rescanBtn, "…", async () => {
       try {
-        const res = await api(`/api/shows/${encodePath(showId)}/rescan`, {
-          method: "POST",
-          body: JSON.stringify({ reset_order: false }),
-        });
+        const res = await getMediaProvider().rescanShow(showId, { resetOrder: false });
+        if (!res) return;
         showToast(
           `Rescanned: +${res.diff.added} added, -${res.diff.removed} removed`,
           "success"

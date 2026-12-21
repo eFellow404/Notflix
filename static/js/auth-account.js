@@ -11,6 +11,7 @@ import {
   showToast,
 } from "./utils.js";
 import { state } from "./state.js";
+import { saveOfflineProfile } from "./offline.js";
 import {
   checkSecureContext,
   derivePasswordKeys,
@@ -153,6 +154,12 @@ async function handleChangePassword(ev) {
         });
         if (res.crypto_bundle) {
           state.cryptoBundle = res.crypto_bundle;
+          saveOfflineProfile(
+            state.authEnabled,
+            state.currentUser,
+            state.e2eeEnabled,
+            state.cryptoBundle,
+          );
         }
         clearInputs(CHANGE_PASSWORD_INPUTS);
         showToast("Password & vault key updated", "success");
